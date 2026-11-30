@@ -221,7 +221,11 @@ export async function discoverAirportZones(
     out geom 40;
   `;
 
-  const data = await queryOverpassJson(queryBody, { timeoutMs: 16000, passes: 2 });
+  const data = await queryOverpassJson(queryBody, {
+    timeoutMs: 4500,
+    totalBudgetMs: 6500,
+    passes: 1,
+  });
   if (!data) {
     return [];
   }
@@ -260,6 +264,282 @@ export async function discoverAirportZones(
   return zones;
 }
 
+function buildCorridorQueryClauses(activity: ActivityType): string {
+  if (activity === 'hike') {
+    return `
+      way["highway"~"path|track|footway|bridleway"]["highway"!~"living_street|service|construction"]["aeroway"!~"."];
+      relation["route"="hiking"];
+      node["highway"="trailhead"];
+      way["leisure"="nature_reserve"];
+    `;
+  }
+  if (activity === 'mountain_bike') {
+    return `
+      way["highway"~"track|path|bridleway"]["bicycle"!~"no"]["aeroway"!~"."];
+      relation["route"="mtb"];
+      way["route"="mtb"];
+      way["mtb:scale"];
+      node["highway"="trailhead"];
+      way["highway"~"track|path|cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"];
+    `;
+  }
+  if (activity === 'road_bike' || activity === 'bike') {
+    return `
+      way["name"~"greenbelt|greenway|cycleway|bike path",i]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+      way["highway"="cycleway"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+      way["cycleway"~"lane|track|opposite_lane|opposite_track"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+      way["bicycle"="designated"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+      way["highway"~"residential|living_street"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["bicycle"!~"no"]["aeroway"!~"."];
+    `;
+  }
+  return `
+    way["name"~"greenbelt|greenway|riverwalk|river path|esplanade",i]["footway"!~"sidewalk|crossing"];
+    way["highway"~"cycleway|path|pedestrian|footway"]["footway"!~"sidewalk|crossing|traffic_island|access_aisle"]["foot"!~"no"]["highway"!~"motorway|trunk|primary|secondary|service|construction"]["aeroway"!~"."];
+    way["leisure"~"park|garden|nature_reserve"];
+    way["highway"~"living_street|residential|unclassified"]["aeroway"!~"."];
+  `;
+}
+
+function parseCorridorElements(
+  elements: any[],
+  center: LatLng,
+  radiusKm: number,
+  activity: ActivityType,
+  airportZones: AirportZone[] = []
+): CorridorNode[] {
+  const byWayId = new Map<number, CorridorNode>();
+
+  for (const el of elements) {
+    const tags = el.tags || {};
+    // Crossing nodes (traffic_signals / stop) from merged queries are not corridors
+    if (el.type === 'node' && tags.highway !== 'trailhead') continue;
+
+    const wayId = Number(el.id);
+    if (!Number.isFinite(wayId) || byWayId.has(wayId)) continue;
+
+    if (isAirportInfrastructure(tags, tags.name, tags.ref)) continue;
+
+    // Extract geometry points from way, relation members, or trailhead node
+    const geomPts: [number, number][] = [];
+    if (Array.isArray(el.geometry)) {
+      for (const g of el.geometry) {
+        if (typeof g.lat === 'number' && typeof g.lon === 'number') {
+          geomPts.push([g.lat, g.lon]);
+        }
+      }
+    } else if (Array.isArray(el.members)) {
+      for (const m of el.members) {
+        if (Array.isArray(m.geometry)) {
+          for (const g of m.geometry) {
+            if (typeof g.lat === 'number' && typeof g.lon === 'number') {
+              geomPts.push([g.lat, g.lon]);
+            }
+          }
+        }
+      }
+    } else if (typeof el.lat === 'number' && typeof el.lon === 'number') {
+      geomPts.push([el.lat, el.lon]);
+    }
+
+    if (geomPts.length === 0) continue;
+
+    // Find the nearest point on the element's real geometry to `center` (C-7)
+    let nearestPt = geomPts[0];
+    let minDistM = calculateDistanceMeters([center.lat, center.lng], nearestPt);
+    for (let i = 1; i < geomPts.length; i++) {
+      const d = calculateDistanceMeters([center.lat, center.lng], geomPts[i]);
+      if (d < minDistM) {
+        minDistM = d;
+        nearestPt = geomPts[i];
+      }
+    }
+
+    if (minDistM > radiusKm * 1500 || minDistM < 30) continue;
+    if (isPointNearAirportZone(nearestPt, airportZones)) continue;
+
+    // Enforce C-5 road tag checks (speed limit, unpaved for road_bike, sidewalk exclusion)
+    if (!isWayAllowedForActivity(tags, activity)) continue;
+
+    const surfaceTag = (tags.surface || '').toLowerCase();
+    let nodeType: CorridorNode['type'] = 'greenway';
+    let mtbScale: number | undefined;
+
+    if (activity === 'hike') {
+      nodeType = 'trail';
+    } else if (activity === 'mountain_bike') {
+      const scaleStr = tags['mtb:scale'] || tags['mtb:scale:uphill'];
+      if (scaleStr !== undefined) {
+        const match = String(scaleStr).match(/(\d+)/);
+        if (match) mtbScale = parseInt(match[1], 10);
+      }
+
+      const isExplicitMtb =
+        tags.route === 'mtb' || tags.highway === 'trailhead' || mtbScale !== undefined;
+      const isGravelOrUnpaved =
+        /gravel|fine_gravel|compacted|dirt|unpaved|ground|earth/i.test(surfaceTag) ||
+        tags.highway === 'track' ||
+        (tags.highway === 'path' && !isExplicitMtb);
+
+      if (isExplicitMtb) nodeType = 'mtb_trail';
+      else if (isGravelOrUnpaved) nodeType = 'gravel_path';
+      else if (tags.highway === 'residential') nodeType = 'quiet_street';
+      else nodeType = 'gravel_path';
+    } else if (activity === 'road_bike' || activity === 'bike') {
+      if (tags.name && /greenbelt|greenway|riverwalk|river path|cycleway|bike path/i.test(tags.name)) {
+        nodeType = 'greenway';
+      } else if (tags.cycleway || tags.bicycle === 'designated') {
+        nodeType = 'bike_lane';
+      } else if (
+        tags.highway === 'cycleway' ||
+        /paved|asphalt|concrete/i.test(surfaceTag)
+      ) {
+        nodeType = 'greenway';
+      } else {
+        nodeType = 'quiet_street';
+      }
+    } else {
+      if (
+        (tags.name && /greenbelt|greenway|riverwalk|river path|esplanade/i.test(tags.name)) ||
+        tags.highway === 'cycleway'
+      ) {
+        nodeType = 'greenway';
+      } else if (tags.leisure === 'park' || tags.leisure === 'garden' || tags.leisure === 'nature_reserve') {
+        nodeType = 'park';
+      } else {
+        nodeType = 'quiet_street';
+      }
+    }
+
+    // Downsample stored geometry to ~16 points along the way for efficient traversal
+    const step = Math.max(1, Math.floor(geomPts.length / 16));
+    const sampledGeom: [number, number][] = [];
+    for (let i = 0; i < geomPts.length; i += step) {
+      sampledGeom.push(geomPts[i]);
+    }
+    const last = geomPts[geomPts.length - 1];
+    if (sampledGeom[sampledGeom.length - 1] !== last) sampledGeom.push(last);
+
+    byWayId.set(wayId, {
+      wayId,
+      lat: nearestPt[0],
+      lng: nearestPt[1],
+      geometry: sampledGeom,
+      type: nodeType,
+      name: tags.name,
+      surface: tags.surface,
+      mtbScale,
+      distanceFromStartM: minDistM,
+    });
+  }
+
+  return Array.from(byWayId.values())
+    .sort((a, b) => a.distanceFromStartM - b.distanceFromStartM)
+    .slice(0, 140);
+}
+
+function parseSafeCrossingElements(elements: any[]): SafeCrossingNode[] {
+  const nodes: SafeCrossingNode[] = [];
+  for (const el of elements) {
+    if (el.type !== 'node') continue;
+    const lat = el.lat;
+    const lng = el.lon;
+    if (typeof lat !== 'number' || typeof lng !== 'number') continue;
+
+    const tags = el.tags || {};
+    const isSignal =
+      tags.highway === 'traffic_signals' ||
+      tags.crossing === 'traffic_signals' ||
+      tags['crossing:signals'] === 'yes';
+    const isAllWayStop =
+      tags.highway === 'stop' &&
+      (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes');
+
+    if (!isSignal && !isAllWayStop) continue;
+
+    nodes.push({
+      lat,
+      lng,
+      type: isSignal ? 'traffic_signals' : 'stop',
+      name: tags.name,
+      roadName: tags['addr:street'] || tags.name,
+    });
+  }
+  return nodes;
+}
+
+/**
+ * Fetches activity corridors AND protected crossing nodes in ONE bounded Overpass query
+ * so upfront discovery never burns two sequential mirror cycles.
+ */
+export async function discoverCorridorAndCrossingContext(
+  center: LatLng,
+  radiusKm: number,
+  activity: ActivityType,
+  airportZones: AirportZone[] = []
+): Promise<{ corridors: CorridorNode[]; safeCrossingNodes: SafeCrossingNode[] }> {
+  const corridorKey = `${activity}_${center.lat.toFixed(2)}_${center.lng.toFixed(2)}_${Math.round(
+    radiusKm * 10
+  )}`;
+  const crossingKey = `${center.lat.toFixed(2)}_${center.lng.toFixed(2)}_${Math.round(
+    radiusKm * 10
+  )}`;
+
+  const cachedCorridors = corridorCache.get(corridorKey);
+  const cachedCrossings = safeCrossingCache.get(crossingKey);
+  if (cachedCorridors && cachedCrossings) {
+    return { corridors: cachedCorridors, safeCrossingNodes: cachedCrossings };
+  }
+
+  const radiusMeters = Math.min(20000, Math.max(800, Math.round(radiusKm * 1000 * 1.3)));
+  const bbox = formatOverpassBbox(center, radiusMeters);
+  const queryBody = `
+    [out:json][timeout:6][bbox:${bbox}];
+    (
+      ${buildCorridorQueryClauses(activity)}
+      node["highway"="traffic_signals"];
+      node["crossing"="traffic_signals"];
+      node["crossing:signals"="yes"];
+      node["highway"="stop"]["stop"="all"];
+      node["highway"="stop"]["direction"="all"];
+      node["highway"="stop"]["all_way"="yes"];
+    );
+    out geom 260;
+  `;
+
+  const data = await queryOverpassJson(queryBody, {
+    timeoutMs: 4500,
+    totalBudgetMs: 6500,
+    passes: 1,
+  });
+
+  if (!data) {
+    return {
+      corridors: cachedCorridors ?? [],
+      safeCrossingNodes: cachedCrossings ?? [],
+    };
+  }
+
+  let corridors = cachedCorridors ?? [];
+  if (!cachedCorridors) {
+    try {
+      corridors = parseCorridorElements(data.elements, center, radiusKm, activity, airportZones);
+      if (corridors.length > 0) {
+        corridorCache.set(corridorKey, corridors);
+      }
+    } catch {
+      corridors = [];
+    }
+  }
+
+  let safeCrossingNodes = cachedCrossings ?? [];
+  if (!cachedCrossings) {
+    safeCrossingNodes = parseSafeCrossingElements(data.elements);
+    safeCrossingCache.set(crossingKey, safeCrossingNodes);
+  }
+
+  return { corridors, safeCrossingNodes };
+}
+
 /**
  * Discovers corridors tailored to activity using `out geom`, picking the nearest point on each
  * element's real geometry to `center`, deduplicating 1 result per way ID, and sorting by distance
@@ -280,193 +560,30 @@ export async function discoverCorridorNodes(
 
   const radiusMeters = Math.min(20000, Math.max(800, Math.round(radiusKm * 1000 * 1.3)));
   const bbox = formatOverpassBbox(center, radiusMeters);
-
-  let queryBody = '';
-  if (activity === 'hike') {
-    queryBody = `
-      [out:json][timeout:12][bbox:${bbox}];
-      (
-        way["highway"~"path|track|footway|bridleway"]["highway"!~"living_street|service|construction"]["aeroway"!~"."];
-        relation["route"="hiking"];
-        node["highway"="trailhead"];
-        way["leisure"="nature_reserve"];
-      );
-      out geom 160;
-    `;
-  } else if (activity === 'mountain_bike') {
-    queryBody = `
-      [out:json][timeout:12][bbox:${bbox}];
-      (
-        way["highway"~"track|path|bridleway"]["bicycle"!~"no"]["aeroway"!~"."];
-        relation["route"="mtb"];
-        way["route"="mtb"];
-        way["mtb:scale"];
-        node["highway"="trailhead"];
-        way["highway"~"track|path|cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"];
-      );
-      out geom 200;
-    `;
-  } else if (activity === 'road_bike' || activity === 'bike') {
-    queryBody = `
-      [out:json][timeout:12][bbox:${bbox}];
-      (
-        way["name"~"greenbelt|greenway|cycleway|bike path",i]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-        way["highway"="cycleway"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-        way["cycleway"~"lane|track|opposite_lane|opposite_track"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-        way["bicycle"="designated"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-        way["highway"~"residential|living_street"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["bicycle"!~"no"]["aeroway"!~"."];
-      );
-      out geom 220;
-    `;
-  } else {
-    queryBody = `
-      [out:json][timeout:12][bbox:${bbox}];
-      (
-        way["name"~"greenbelt|greenway|riverwalk|river path|esplanade",i]["footway"!~"sidewalk|crossing"];
-        way["highway"~"cycleway|path|pedestrian|footway"]["footway"!~"sidewalk|crossing|traffic_island|access_aisle"]["foot"!~"no"]["highway"!~"motorway|trunk|primary|secondary|service|construction"]["aeroway"!~"."];
-        way["leisure"~"park|garden|nature_reserve"];
-        way["highway"~"living_street|residential|unclassified"]["aeroway"!~"."];
-      );
-      out geom 220;
-    `;
-  }
+  const queryBody = `
+    [out:json][timeout:6][bbox:${bbox}];
+    (
+      ${buildCorridorQueryClauses(activity)}
+    );
+    out geom 220;
+  `;
 
   const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 13500,
+    timeoutMs: 4500,
+    totalBudgetMs: 6500,
     passes: 1,
     requireElements: true,
   });
 
   if (data) {
     try {
-
-      const byWayId = new Map<number, CorridorNode>();
-
-      for (const el of data.elements) {
-        const wayId = Number(el.id);
-        if (!Number.isFinite(wayId) || byWayId.has(wayId)) continue;
-
-        const tags = el.tags || {};
-        if (isAirportInfrastructure(tags, tags.name, tags.ref)) continue;
-
-        // Extract geometry points from way, relation members, or node
-        const geomPts: [number, number][] = [];
-        if (Array.isArray(el.geometry)) {
-          for (const g of el.geometry) {
-            if (typeof g.lat === 'number' && typeof g.lon === 'number') {
-              geomPts.push([g.lat, g.lon]);
-            }
-          }
-        } else if (Array.isArray(el.members)) {
-          for (const m of el.members) {
-            if (Array.isArray(m.geometry)) {
-              for (const g of m.geometry) {
-                if (typeof g.lat === 'number' && typeof g.lon === 'number') {
-                  geomPts.push([g.lat, g.lon]);
-                }
-              }
-            }
-          }
-        } else if (typeof el.lat === 'number' && typeof el.lon === 'number') {
-          geomPts.push([el.lat, el.lon]);
-        }
-
-        if (geomPts.length === 0) continue;
-
-        // Find the nearest point on the element's real geometry to `center` (C-7)
-        let nearestPt = geomPts[0];
-        let minDistM = calculateDistanceMeters([center.lat, center.lng], nearestPt);
-        for (let i = 1; i < geomPts.length; i++) {
-          const d = calculateDistanceMeters([center.lat, center.lng], geomPts[i]);
-          if (d < minDistM) {
-            minDistM = d;
-            nearestPt = geomPts[i];
-          }
-        }
-
-        if (minDistM > radiusKm * 1500 || minDistM < 30) continue;
-        if (isPointNearAirportZone(nearestPt, airportZones)) continue;
-
-        // Enforce C-5 road tag checks (speed limit, unpaved for road_bike, sidewalk exclusion)
-        if (!isWayAllowedForActivity(tags, activity)) continue;
-
-        const surfaceTag = (tags.surface || '').toLowerCase();
-        let nodeType: CorridorNode['type'] = 'greenway';
-        let mtbScale: number | undefined;
-
-        if (activity === 'hike') {
-          nodeType = 'trail';
-        } else if (activity === 'mountain_bike') {
-          const scaleStr = tags['mtb:scale'] || tags['mtb:scale:uphill'];
-          if (scaleStr !== undefined) {
-            const match = String(scaleStr).match(/(\d+)/);
-            if (match) mtbScale = parseInt(match[1], 10);
-          }
-
-          const isExplicitMtb =
-            tags.route === 'mtb' || tags.highway === 'trailhead' || mtbScale !== undefined;
-          const isGravelOrUnpaved =
-            /gravel|fine_gravel|compacted|dirt|unpaved|ground|earth/i.test(surfaceTag) ||
-            tags.highway === 'track' ||
-            (tags.highway === 'path' && !isExplicitMtb);
-
-          if (isExplicitMtb) nodeType = 'mtb_trail';
-          else if (isGravelOrUnpaved) nodeType = 'gravel_path';
-          else if (tags.highway === 'residential') nodeType = 'quiet_street';
-          else nodeType = 'gravel_path';
-        } else if (activity === 'road_bike' || activity === 'bike') {
-          if (tags.name && /greenbelt|greenway|riverwalk|river path|cycleway|bike path/i.test(tags.name)) {
-            nodeType = 'greenway';
-          } else if (tags.cycleway || tags.bicycle === 'designated') {
-            nodeType = 'bike_lane';
-          } else if (
-            tags.highway === 'cycleway' ||
-            /paved|asphalt|concrete/i.test(surfaceTag)
-          ) {
-            nodeType = 'greenway';
-          } else {
-            nodeType = 'quiet_street';
-          }
-        } else {
-          if (
-            (tags.name && /greenbelt|greenway|riverwalk|river path|esplanade/i.test(tags.name)) ||
-            tags.highway === 'cycleway'
-          ) {
-            nodeType = 'greenway';
-          } else if (tags.leisure === 'park' || tags.leisure === 'garden' || tags.leisure === 'nature_reserve') {
-            nodeType = 'park';
-          } else {
-            nodeType = 'quiet_street';
-          }
-        }
-
-        // Downsample stored geometry to ~16 points along the way for efficient traversal
-        const step = Math.max(1, Math.floor(geomPts.length / 16));
-        const sampledGeom: [number, number][] = [];
-        for (let i = 0; i < geomPts.length; i += step) {
-          sampledGeom.push(geomPts[i]);
-        }
-        const last = geomPts[geomPts.length - 1];
-        if (sampledGeom[sampledGeom.length - 1] !== last) sampledGeom.push(last);
-
-        byWayId.set(wayId, {
-          wayId,
-          lat: nearestPt[0],
-          lng: nearestPt[1],
-          geometry: sampledGeom,
-          type: nodeType,
-          name: tags.name,
-          surface: tags.surface,
-          mtbScale,
-          distanceFromStartM: minDistM,
-        });
-      }
-
-      // Sort by distance BEFORE capping (C-7)
-      const sorted = Array.from(byWayId.values())
-        .sort((a, b) => a.distanceFromStartM - b.distanceFromStartM)
-        .slice(0, 140);
-
+      const sorted = parseCorridorElements(
+        data.elements,
+        center,
+        radiusKm,
+        activity,
+        airportZones
+      );
       if (sorted.length > 0) {
         corridorCache.set(cacheKey, sorted);
         return sorted;
@@ -497,7 +614,7 @@ export async function discoverSafeCrossings(
   const radiusMeters = Math.min(15000, Math.max(500, Math.round(radiusKm * 1000 * 1.3)));
   const bbox = formatOverpassBbox(center, radiusMeters);
   const queryBody = `
-    [out:json][timeout:11][bbox:${bbox}];
+    [out:json][timeout:6][bbox:${bbox}];
     (
       node["highway"="traffic_signals"];
       node["crossing"="traffic_signals"];
@@ -509,34 +626,13 @@ export async function discoverSafeCrossings(
     out 120;
   `;
 
-  const data = await queryOverpassJson(queryBody, { timeoutMs: 12500, passes: 1 });
+  const data = await queryOverpassJson(queryBody, {
+    timeoutMs: 4500,
+    totalBudgetMs: 6500,
+    passes: 1,
+  });
   if (data) {
-    const nodes: SafeCrossingNode[] = [];
-    for (const el of data.elements) {
-      const lat = el.lat;
-      const lng = el.lon;
-      if (typeof lat !== 'number' || typeof lng !== 'number') continue;
-
-      const tags = el.tags || {};
-      const isSignal =
-        tags.highway === 'traffic_signals' ||
-        tags.crossing === 'traffic_signals' ||
-        tags['crossing:signals'] === 'yes';
-      const isAllWayStop =
-        tags.highway === 'stop' &&
-        (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes');
-
-      if (!isSignal && !isAllWayStop) continue;
-
-      nodes.push({
-        lat,
-        lng,
-        type: isSignal ? 'traffic_signals' : 'stop',
-        name: tags.name,
-        roadName: tags['addr:street'] || tags.name,
-      });
-    }
-
+    const nodes = parseSafeCrossingElements(data.elements);
     safeCrossingCache.set(cacheKey, nodes);
     return nodes;
   }
@@ -577,14 +673,18 @@ async function auditRouteNodesViaOverpass(
 
   if (!cached) {
     const queryBody = `
-      [out:json][timeout:12];
+      [out:json][timeout:6];
       node(id:${queryIds.join(',')})->.rnodes;
       .rnodes out skel;
       way(bn.rnodes)["highway"];
       out body;
     `;
 
-    const data = await queryOverpassJson(queryBody, { timeoutMs: 13500, passes: 1 });
+    const data = await queryOverpassJson(queryBody, {
+      timeoutMs: 4500,
+      totalBudgetMs: 6000,
+      passes: 1,
+    });
     if (data) {
       const waysById = new Map<number, OsmWayInfo>();
       const waysByNodeId = new Map<number, OsmWayInfo[]>();
@@ -877,6 +977,7 @@ export interface RealRoadPathResult {
   hasAirportProximity: boolean;
   hasHighSpeedRoad: boolean;
   hasUnpavedTrail: boolean;
+  routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
 
@@ -916,8 +1017,7 @@ function getFossgisEndpoints(
 
 /**
  * Fetches real-road geometry exclusively from FOSSGIS OSRM (`routed-bike` / `routed-foot`)
- * using throttledFetch (C-15), requests `annotations=nodes`, and audits real OSM way tags (C-5)
- * plus real airport boundaries (C-6).
+ * using throttledFetch (C-15), requests `annotations=nodes`, and optionally audits OSM way tags (C-5).
  */
 export async function fetchRealRoadPath(
   waypoints: [number, number][],
@@ -929,6 +1029,7 @@ export async function fetchRealRoadPath(
     preferRoadLayout?: boolean;
     airportZones?: AirportZone[];
     budget?: RoutingBudget;
+    skipOverpassAudit?: boolean;
   } = {}
 ): Promise<RealRoadPathResult | null> {
   if (waypoints.length < 2) return null;
@@ -940,6 +1041,7 @@ export async function fetchRealRoadPath(
     preferRoadLayout = activity !== 'hike',
     airportZones = [],
     budget,
+    skipOverpassAudit = false,
   } = options;
 
   const coordString = waypoints
@@ -953,11 +1055,11 @@ export async function fetchRealRoadPath(
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    const timeoutId = setTimeout(() => controller.abort(), 5500);
 
     try {
       if (budget) budget.used += 1;
-      const response = await throttledFetch(url, { signal: controller.signal }, 1100, 2);
+      const response = await throttledFetch(url, { signal: controller.signal }, 1100, 1);
       clearTimeout(timeoutId);
 
       if (!response.ok) continue;
@@ -1005,6 +1107,19 @@ export async function fetchRealRoadPath(
         hasAirportProximity = true;
       }
 
+      if (skipOverpassAudit) {
+        return {
+          coordinates: cleanCoords,
+          distanceKm: distKm,
+          safeCrossings: [],
+          hasProhibitedRamps,
+          hasAirportProximity,
+          hasHighSpeedRoad: false,
+          hasUnpavedTrail: false,
+          routeNodeIds,
+        };
+      }
+
       // Real OSM way-tag audit (C-5 + C-1)
       const audit = await auditRouteNodesViaOverpass(routeNodeIds, activity, safeCrossingNodes);
 
@@ -1016,6 +1131,7 @@ export async function fetchRealRoadPath(
         hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
         hasUnpavedTrail: audit.hasUnpavedTrail,
+        routeNodeIds,
         audit,
       };
     } catch {
@@ -1078,6 +1194,7 @@ export async function snapWaypointsToRealRoads(
     safeCrossingNodes?: SafeCrossingNode[];
     airportZones?: AirportZone[];
     budget?: RoutingBudget;
+    skipOverpassAudit?: boolean;
   } = {}
 ): Promise<RealRoadPathResult | null> {
   if (waypoints.length < 2) return null;
@@ -1111,6 +1228,7 @@ export async function snapWaypointsToRealRoads(
   let hasHighSpeedRoad = false;
   let hasUnpavedTrail = false;
   const allCrossings: SafeCrossing[] = [];
+  const allRouteNodeIds: number[] = [];
   let lastAudit: RouteTagAuditResult | undefined;
 
   for (let i = 0; i < cleanWaypoints.length - 1; i += chunkSize - 1) {
@@ -1134,6 +1252,7 @@ export async function snapWaypointsToRealRoads(
     hasHighSpeedRoad = hasHighSpeedRoad || roadResult.hasHighSpeedRoad;
     hasUnpavedTrail = hasUnpavedTrail || roadResult.hasUnpavedTrail;
     allCrossings.push(...roadResult.safeCrossings);
+    if (roadResult.routeNodeIds) allRouteNodeIds.push(...roadResult.routeNodeIds);
     if (roadResult.audit) lastAudit = roadResult.audit;
   }
 
@@ -1147,6 +1266,7 @@ export async function snapWaypointsToRealRoads(
     hasAirportProximity,
     hasHighSpeedRoad,
     hasUnpavedTrail,
+    routeNodeIds: allRouteNodeIds,
     audit: lastAudit,
   };
 }
@@ -1590,6 +1710,8 @@ export async function generateRoadLoopRoute(
 ): Promise<{
   coordinates: [number, number][];
   safeCrossings: SafeCrossing[];
+  safeCrossingNodes: SafeCrossingNode[];
+  routeNodeIds: number[];
   technicalWarnings?: TechnicalSegmentWarning[];
   gravelFallbackUsed?: boolean;
   safetyFallbackUsed?: boolean;
@@ -1597,13 +1719,17 @@ export async function generateRoadLoopRoute(
   surfaceType?: string;
 }> {
   let radiusKm = Math.max(0.2, targetDistanceKm / (2 * Math.PI * 1.35));
-  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.05;
+  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.08;
 
   const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
-  const corridors = await discoverCorridorNodes(start, radiusKm * 1.4, activity, airportZones);
-  const safeCrossingNodes = await discoverSafeCrossings(start, radiusKm * 1.4);
+  const { corridors, safeCrossingNodes } = await discoverCorridorAndCrossingContext(
+    start,
+    radiusKm * 1.4,
+    activity,
+    airportZones
+  );
 
   const preferRoadLayout =
     activity !== 'hike' || !corridors.some((c) => c.type === 'trail');
@@ -1611,6 +1737,7 @@ export async function generateRoadLoopRoute(
   interface Candidate {
     coords: [number, number][];
     safeCrossings: SafeCrossing[];
+    routeNodeIds: number[];
     diffKm: number;
     audit?: RouteTagAuditResult;
     safe: boolean;
@@ -1632,6 +1759,7 @@ export async function generateRoadLoopRoute(
     const cand: Candidate = {
       coords: cleaned,
       safeCrossings: res.safeCrossings,
+      routeNodeIds: res.routeNodeIds ?? [],
       diffKm,
       audit: res.audit,
       safe: isSafe,
@@ -1655,6 +1783,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout: false,
         airportZones,
         budget,
+        skipOverpassAudit: true,
       });
       if (res && res.coordinates.length > 5) {
         const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
@@ -1677,6 +1806,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout: true,
         airportZones,
         budget,
+        skipOverpassAudit: true,
       });
       if (res && res.coordinates.length > 5) {
         const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
@@ -1685,11 +1815,11 @@ export async function generateRoadLoopRoute(
     }
   }
 
-  // 2. Calibration passes until within ±5% (±10% MTB)
+  // 2. Fast calibration passes (max 2) until within ±8% (±10% MTB)
   if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
-    for (let pass = 1; pass <= 4; pass++) {
+    for (let pass = 1; pass <= 2; pass++) {
       if (budget.used >= budget.maxCalls) break;
-      budget.onStatus?.(`Routing loop pass ${pass} of 4…`);
+      budget.onStatus?.(`Routing loop pass ${pass} of 2…`);
 
       const waypoints = createLoopWaypoints(
         start,
@@ -1707,6 +1837,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout,
         airportZones,
         budget,
+        skipOverpassAudit: true,
       });
 
       if (!res || res.coordinates.length <= 5) {
@@ -1746,6 +1877,7 @@ export async function generateRoadLoopRoute(
       preferRoadLayout,
       airportZones,
       budget,
+      skipOverpassAudit: true,
     });
     if (fbRes && fbRes.coordinates.length > 4) {
       const cleaned = eliminateSpursAndInAndOuts(fbRes.coordinates, true);
@@ -1770,6 +1902,8 @@ export async function generateRoadLoopRoute(
   return {
     coordinates: finalCoords,
     safeCrossings: winner.safeCrossings,
+    safeCrossingNodes,
+    routeNodeIds: winner.routeNodeIds,
     technicalWarnings: technicalWarnings.length > 0 ? technicalWarnings : undefined,
     gravelFallbackUsed: gravelFallbackUsed || undefined,
     safetyFallbackUsed: !winner.safe || undefined,
@@ -1779,7 +1913,7 @@ export async function generateRoadLoopRoute(
 }
 
 /**
- * Generates real-road Out-and-Back route with ±5% accuracy (±10% MTB),
+ * Generates real-road Out-and-Back route with ±8% accuracy (±10% MTB),
  * skips dead-end short legs when other bearings exist (C-8),
  * adjusts MTB return leg distance (C-8), and never draws straight lines (C-3).
  */
@@ -1791,6 +1925,8 @@ export async function generateRoadOutAndBackRoute(
 ): Promise<{
   coordinates: [number, number][];
   safeCrossings: SafeCrossing[];
+  safeCrossingNodes: SafeCrossingNode[];
+  routeNodeIds: number[];
   technicalWarnings?: TechnicalSegmentWarning[];
   gravelFallbackUsed?: boolean;
   safetyFallbackUsed?: boolean;
@@ -1801,13 +1937,17 @@ export async function generateRoadOutAndBackRoute(
   const kmPerLat = 111.0;
   const kmPerLng = 111.0 * Math.cos(latRad);
   const halfTargetKm = targetDistanceKm / 2;
-  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.05;
+  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.08;
 
   const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
-  const corridors = await discoverCorridorNodes(start, halfTargetKm * 1.4, activity, airportZones);
-  const safeCrossingNodes = await discoverSafeCrossings(start, halfTargetKm * 1.4);
+  const { corridors, safeCrossingNodes } = await discoverCorridorAndCrossingContext(
+    start,
+    halfTargetKm * 1.4,
+    activity,
+    airportZones
+  );
 
   const preferRoadLayout =
     activity !== 'hike' || !corridors.some((c) => c.type === 'trail');
@@ -1851,6 +1991,7 @@ export async function generateRoadOutAndBackRoute(
   interface Candidate {
     coords: [number, number][];
     safeCrossings: SafeCrossing[];
+    routeNodeIds: number[];
     diffKm: number;
     audit?: RouteTagAuditResult;
     safe: boolean;
@@ -1887,7 +2028,8 @@ export async function generateRoadOutAndBackRoute(
 
   const recordCandidate = (
     combined: [number, number][],
-    res: RealRoadPathResult
+    res: RealRoadPathResult,
+    extraNodeIds: number[] = []
   ) => {
     if (res.hasProhibitedRamps || res.hasAirportProximity) return;
     const dist = calculateTotalDistanceKm(combined);
@@ -1898,6 +2040,7 @@ export async function generateRoadOutAndBackRoute(
     const cand: Candidate = {
       coords: combined,
       safeCrossings: res.safeCrossings,
+      routeNodeIds: [...(res.routeNodeIds ?? []), ...extraNodeIds],
       diffKm,
       audit: res.audit,
       safe: isSafe,
@@ -1927,6 +2070,7 @@ export async function generateRoadOutAndBackRoute(
         preferRoadLayout: true,
         airportZones,
         budget,
+        skipOverpassAudit: true,
       });
       if (outResult && outResult.coordinates.length > 2) {
         const leg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
@@ -1939,8 +2083,8 @@ export async function generateRoadOutAndBackRoute(
     }
   }
 
-  // 2. Multi-bearing out-and-back passes (skips short dead-end bearings per C-8)
-  const bearingOffsets = [0, 0.7, -0.7, 1.5, -1.5, Math.PI];
+  // 2. Multi-bearing out-and-back passes (3 well-spaced directions; skips short dead-ends per C-8)
+  const bearingOffsets = [0, 1.1, -1.1];
   if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
     for (let pass = 0; pass < bearingOffsets.length; pass++) {
       if (budget.used >= budget.maxCalls) break;
@@ -2007,6 +2151,7 @@ export async function generateRoadOutAndBackRoute(
           preferRoadLayout,
           airportZones,
           budget,
+          skipOverpassAudit: true,
         }
       );
 
@@ -2024,6 +2169,7 @@ export async function generateRoadOutAndBackRoute(
       }
 
       let inboundLeg: [number, number][] = [];
+      let returnNodeIds: number[] = [];
       if (activity === 'mountain_bike' && budget.used < budget.maxCalls) {
         const turnaround = outboundLeg[outboundLeg.length - 1];
         const returnRes = await fetchRealRoadPath(
@@ -2035,6 +2181,7 @@ export async function generateRoadOutAndBackRoute(
             preferRoadLayout: false,
             airportZones,
             budget,
+            skipOverpassAudit: true,
           }
         );
         if (
@@ -2049,6 +2196,7 @@ export async function generateRoadOutAndBackRoute(
           const remainingBudgetKm = Math.max(0.2, targetDistanceKm - outDistKm);
           if (Math.abs(retDistKm - remainingBudgetKm) / targetDistanceKm <= toleranceMargin) {
             inboundLeg = cleanRet;
+            returnNodeIds = returnRes.routeNodeIds ?? [];
           } else if (retDistKm > remainingBudgetKm && outDistKm <= targetDistanceKm * 0.55) {
             // Re-slice outbound shorter to fit asymmetric MTB trail return loop within ±10%
             const adjustedOut = sliceOutboundAndMirror(
@@ -2061,7 +2209,7 @@ export async function generateRoadOutAndBackRoute(
                 targetDistanceKm <=
               toleranceMargin
             ) {
-              recordCandidate(adjCombined, outResult);
+              recordCandidate(adjCombined, outResult, returnRes.routeNodeIds ?? []);
               if (bestSafe && bestSafe.diffKm / targetDistanceKm <= toleranceMargin) break;
               continue;
             }
@@ -2074,7 +2222,7 @@ export async function generateRoadOutAndBackRoute(
       }
 
       const combined = [...outboundLeg, ...inboundLeg.slice(1)];
-      recordCandidate(combined, outResult);
+      recordCandidate(combined, outResult, returnNodeIds);
 
       if (bestSafe && bestSafe.diffKm / targetDistanceKm <= toleranceMargin) {
         break;
@@ -2104,6 +2252,8 @@ export async function generateRoadOutAndBackRoute(
   return {
     coordinates: finalCoords,
     safeCrossings: winner.safeCrossings,
+    safeCrossingNodes,
+    routeNodeIds: winner.routeNodeIds,
     technicalWarnings: technicalWarnings.length > 0 ? technicalWarnings : undefined,
     gravelFallbackUsed: gravelFallbackUsed || undefined,
     safetyFallbackUsed: !winner.safe || undefined,
@@ -2188,6 +2338,8 @@ export async function generateFullRoute(params: {
   let rawCoordinates: [number, number][] = [];
   let confidenceScore: number | undefined;
   let safeCrossings: SafeCrossing[] = [];
+  let safeCrossingNodes: SafeCrossingNode[] = [];
+  let winnerNodeIds: number[] = [];
   let technicalWarnings: TechnicalSegmentWarning[] | undefined;
   let gravelFallbackUsed: boolean | undefined;
   let safetyFallbackUsed: boolean | undefined;
@@ -2197,7 +2349,7 @@ export async function generateFullRoute(params: {
 
   if (routeType === 'gps_art') {
     const airportZones: AirportZone[] = [];
-    const safeCrossingNodes = await discoverSafeCrossings(
+    safeCrossingNodes = await discoverSafeCrossings(
       startLocation,
       Math.max(2, targetDistanceKm * 0.5)
     );
@@ -2216,12 +2368,14 @@ export async function generateFullRoute(params: {
           safeCrossingNodes,
           airportZones,
           budget,
+          skipOverpassAudit: true,
         }),
     });
 
     rawCoordinates = artResult.coordinates;
     confidenceScore = artResult.confidenceScore;
     safeCrossings = artResult.safeCrossings;
+    winnerNodeIds = artResult.routeNodeIds ?? [];
     safetyFallbackUsed = artResult.safetyFallbackUsed || undefined;
     computedTerrainFocus = artResult.terrainFocus;
     computedSurfaceType = artResult.surfaceType;
@@ -2235,6 +2389,8 @@ export async function generateFullRoute(params: {
     );
     rawCoordinates = loopResult.coordinates;
     safeCrossings = loopResult.safeCrossings;
+    safeCrossingNodes = loopResult.safeCrossingNodes;
+    winnerNodeIds = loopResult.routeNodeIds;
     technicalWarnings = loopResult.technicalWarnings;
     gravelFallbackUsed = loopResult.gravelFallbackUsed;
     safetyFallbackUsed = loopResult.safetyFallbackUsed;
@@ -2249,6 +2405,8 @@ export async function generateFullRoute(params: {
     );
     rawCoordinates = outBackResult.coordinates;
     safeCrossings = outBackResult.safeCrossings;
+    safeCrossingNodes = outBackResult.safeCrossingNodes;
+    winnerNodeIds = outBackResult.routeNodeIds;
     technicalWarnings = outBackResult.technicalWarnings;
     gravelFallbackUsed = outBackResult.gravelFallbackUsed;
     safetyFallbackUsed = outBackResult.safetyFallbackUsed;
@@ -2269,9 +2427,26 @@ export async function generateFullRoute(params: {
 
   const actualDistanceKm = calculateTotalDistanceKm(rawCoordinates);
 
-  // Real DEM Elevation Profile via Open-Meteo (C-4)
-  onStatus?.('Fetching real elevation profile…');
-  const eleData = await fetchRealElevationProfile(rawCoordinates, unit);
+  // Run ONE post-selection road-tag & crossing audit in parallel with Open-Meteo elevation (C-4, C-5)
+  onStatus?.('Auditing route & elevation…');
+  const [eleData, finalAudit] = await Promise.all([
+    fetchRealElevationProfile(rawCoordinates, unit),
+    winnerNodeIds.length > 0
+      ? auditRouteNodesViaOverpass(winnerNodeIds, activity, safeCrossingNodes)
+      : Promise.resolve(null),
+  ]);
+
+  if (finalAudit && finalAudit.auditedWayCount > 0) {
+    safeCrossings = finalAudit.crossings;
+    computedTerrainFocus = finalAudit.terrainFocus;
+    computedSurfaceType = finalAudit.surfaceType;
+    if (
+      finalAudit.hasHighSpeedRoad ||
+      (activity === 'road_bike' && finalAudit.hasUnpavedTrail)
+    ) {
+      safetyFallbackUsed = true;
+    }
+  }
 
   const workoutStats = calculateWorkoutStats(actualDistanceKm, eleData.gainM, activity);
 

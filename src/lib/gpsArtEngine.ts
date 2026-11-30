@@ -119,6 +119,7 @@ export interface GpsArtRouteCandidateResult {
   hasHighSpeedRoad: boolean;
   hasUnpavedTrail: boolean;
   hasAirportProximity: boolean;
+  routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
 
@@ -128,6 +129,7 @@ export interface GpsArtResult {
   safeCrossings: SafeCrossing[];
   adjustedStart: LatLng;
   safetyFallbackUsed: boolean;
+  routeNodeIds?: number[];
   terrainFocus?: string;
   surfaceType?: string;
 }
@@ -358,13 +360,14 @@ async function fetchUsableStreetSegments(
 ): Promise<RoadSegment[]> {
   const bbox = formatOverpassBbox(center, radiusMeters);
   const queryBody = `
-    [out:json][timeout:12][bbox:${bbox}];
+    [out:json][timeout:6][bbox:${bbox}];
     way["highway"]["highway"!~"motorway|motorway_link|trunk|trunk_link|construction|proposed"];
     out geom 600;
   `;
 
   const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 13500,
+    timeoutMs: 4500,
+    totalBudgetMs: 6500,
     passes: 1,
     requireElements: true,
   });
@@ -498,7 +501,7 @@ export async function generateRoadGpsArtRoute(params: {
     }
   }
 
-  // Keep diverse top 4-5 candidates for routing
+  // Keep diverse top 3 candidates for routing
   placements.sort((a, b) => b.localScore - a.localScore);
   const topCandidates: LocalPlacement[] = [];
   for (const p of placements) {
@@ -510,7 +513,7 @@ export async function generateRoadGpsArtRoute(params: {
     );
     if (!isDuplicate) {
       topCandidates.push(p);
-      if (topCandidates.length >= 4) break;
+      if (topCandidates.length >= 3) break;
     }
   }
 
@@ -564,6 +567,10 @@ export async function generateRoadGpsArtRoute(params: {
       distErrorRatio,
       passesSafety,
     });
+
+    if (passesSafety && fitScore >= 82 && distErrorRatio <= 0.08) {
+      break;
+    }
   }
 
   // Pick best safe candidate (or best routed candidate if safety fallback is necessary)
@@ -584,9 +591,9 @@ export async function generateRoadGpsArtRoute(params: {
 
   let winner = pool[0];
 
-  // C-8 / C-9: Fine-tune scale to hit target distance within ±5% if budget permits
-  for (let tune = 0; tune < 2; tune++) {
-    if (winner.distErrorRatio <= 0.05 || budget.used >= budget.maxCalls) break;
+  // C-8 / C-9: Single quick scale calibration pass if distance error > 8%
+  for (let tune = 0; tune < 1; tune++) {
+    if (winner.distErrorRatio <= 0.08 || budget.used >= budget.maxCalls) break;
     const ratio = targetDistanceKm / Math.max(0.1, winner.routed.distanceKm);
     const nextScaleKm = Math.max(0.06, winner.placement.scaleKm * Math.sqrt(ratio) * 0.95);
     const rebuilt = buildGridAlignedWaypoints(
@@ -642,6 +649,7 @@ export async function generateRoadGpsArtRoute(params: {
     safeCrossings: winner.routed.safeCrossings,
     adjustedStart,
     safetyFallbackUsed: !winner.passesSafety,
+    routeNodeIds: winner.routed.routeNodeIds,
     terrainFocus: winner.routed.audit?.terrainFocus,
     surfaceType: winner.routed.audit?.surfaceType,
   };
