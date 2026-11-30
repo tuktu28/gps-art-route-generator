@@ -119,12 +119,14 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
 
     const zones = await discoverAirportZones({ lat: 41.1234, lng: -73.4567 }, 2);
     expect(zones).toEqual([]);
-    expect(getOrderedOverpassMirrors()).toEqual([]);
+    // Failing mirrors are cooled down but never ALL locked out: the least-recently
+    // failed mirror is still offered, so trail lookups can't silently stop for minutes.
+    expect(getOrderedOverpassMirrors()).toHaveLength(OVERPASS_MIRRORS.length);
 
     const callsAfterFirstFailure = fetchMock.mock.calls.length;
     const secondTry = await queryOverpassJson('[out:json];node(1);out;', { timeoutMs: 2000 });
     expect(secondTry).toBeNull();
-    expect(fetchMock.mock.calls.length).toBe(callsAfterFirstFailure);
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(callsAfterFirstFailure);
   });
 
   it('fetches corridors and safe crossings together in one Overpass request', async () => {
