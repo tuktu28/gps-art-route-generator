@@ -1,12 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  getOrderedOverpassMirrors,
+  OVERPASS_MIRRORS,
+  queryOverpassJson,
+  resetThrottleForTests,
+} from '../net/throttle';
 import {
   calculateTotalDistanceKm,
+  discoverAirportZones,
   eliminateSpursAndInAndOuts,
   enforceDistanceTolerance,
   minimizeMicroTurns,
 } from '../routingEngine';
 
 describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetThrottleForTests();
+  });
+
   it('removes dead-end cul-de-sac spurs returning within 8m while preserving main road corners', () => {
     const withSpur: [number, number][] = [
       [40.0, -105.0],
@@ -52,5 +64,56 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     const dist = calculateTotalDistanceKm(trimmed);
     expect(dist).toBeGreaterThanOrEqual(1.9);
     expect(dist).toBeLessThanOrEqual(2.1);
+  });
+
+  it('fails over across Overpass mirrors and prioritizes the working mirror on subsequent calls', async () => {
+    resetThrottleForTests();
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url === OVERPASS_MIRRORS[0]) {
+        return new Response('<html>406 Not Acceptable</html>', { status: 406 });
+      }
+      if (url === OVERPASS_MIRRORS[1]) {
+        return new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'way',
+                id: 99,
+                tags: { aeroway: 'runway', name: 'Runway 10R' },
+                geometry: [
+                  { lat: 43.56, lon: -116.22 },
+                  { lat: 43.57, lon: -116.21 },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('error', { status: 503 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const zones = await discoverAirportZones({ lat: 43.565, lng: -116.215 }, 3);
+    expect(zones).toHaveLength(1);
+    expect(zones[0].bufferM).toBe(500);
+    expect(getOrderedOverpassMirrors()[0]).toBe(OVERPASS_MIRRORS[1]);
+
+    const data2 = await queryOverpassJson('[out:json];node(1);out;', { timeoutMs: 2000 });
+    expect(data2?.elements).toHaveLength(1);
+    expect(String(fetchMock.mock.calls[2][0])).toBe(OVERPASS_MIRRORS[1]);
+  });
+
+  it('fails closed when all Overpass mirrors fail', async () => {
+    resetThrottleForTests();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('Not Acceptable', { status: 406 }))
+    );
+
+    await expect(
+      discoverAirportZones({ lat: 41.1234, lng: -73.4567 }, 2)
+    ).rejects.toThrow(/Unable to verify nearby airport boundaries/i);
   });
 });
