@@ -3,9 +3,9 @@ import {
   ActivityType,
   DistanceUnit,
   ElevationPoint,
-  ElevationPreference,
   GeneratedRoute,
   LatLng,
+  RouteType,
 } from './types/route';
 import { generateFullRoute } from './lib/routingEngine';
 import { downloadGpxFile } from './lib/gpxExporter';
@@ -64,6 +64,8 @@ export default function App() {
   const [selectedLocation, setSelectedLocation] = useState<LatLng>(DEFAULT_START_LOCATION);
   const [selectedAddress, setSelectedAddress] = useState<string>('Central Park, NYC');
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<string>('');
+  const [routeError, setRouteError] = useState<string | null>(null);
   const [unit, setUnit] = useState<DistanceUnit>('mi');
 
   // Elevation Hover Synchronization
@@ -77,16 +79,15 @@ export default function App() {
     startLocation: LatLng;
     startingAddress: string;
     activity: ActivityType;
-    routeType: any;
+    routeType: RouteType;
     targetDistanceKm: number;
     gpsArtText?: string;
-    elevationPreference: ElevationPreference;
     unit: DistanceUnit;
   }) => {
     setIsLoading(true);
+    setRouteError(null);
+    setLoadingStatus('Starting route generation…');
     try {
-      await new Promise((res) => setTimeout(res, 300));
-
       const route = await generateFullRoute({
         startLocation: params.startLocation,
         startingAddress: params.startingAddress,
@@ -94,16 +95,25 @@ export default function App() {
         routeType: params.routeType,
         targetDistanceKm: params.targetDistanceKm,
         gpsArtText: params.gpsArtText,
-        elevationPreference: params.elevationPreference,
         unit: params.unit,
+        onStatus: (msg) => setLoadingStatus(msg),
       });
 
       setCurrentRoute(route);
+      if (
+        params.routeType === 'gps_art' &&
+        route.startLocation &&
+        (Math.abs(route.startLocation.lat - params.startLocation.lat) > 0.0005 ||
+          Math.abs(route.startLocation.lng - params.startLocation.lng) > 0.0005)
+      ) {
+        setSelectedLocation(route.startLocation);
+      }
     } catch (err: any) {
       console.error('Route generation error:', err);
-      alert(`Error creating route: ${err.message}`);
+      setRouteError(err?.message || 'Unable to generate route at this location.');
     } finally {
       setIsLoading(false);
+      setLoadingStatus('');
     }
   };
 
@@ -111,7 +121,17 @@ export default function App() {
   const handleMapClick = (latLng: LatLng) => {
     setSelectedLocation(latLng);
     setSelectedAddress(`Pin Location (${latLng.lat.toFixed(4)}, ${latLng.lng.toFixed(4)})`);
+    setRouteError(null);
   };
+
+  const protectedCrossingCount =
+    currentRoute?.stats.safeCrossingCount ??
+    currentRoute?.safeCrossings?.filter((c) => c.type !== 'uncontrolled').length ??
+    0;
+  const uncontrolledCrossingCount =
+    currentRoute?.stats.uncontrolledCrossingCount ??
+    currentRoute?.safeCrossings?.filter((c) => c.type === 'uncontrolled').length ??
+    0;
 
   return (
     <div className="min-h-screen bg-[#F8F6F0] dark:bg-[#121715] text-stone-800 dark:text-stone-100 flex flex-col font-sans transition-colors duration-200 selection:bg-[#2D4F3E] selection:text-white">
@@ -224,10 +244,12 @@ export default function App() {
             <RouteForm
               onGenerate={handleGenerateRoute}
               isLoading={isLoading}
+              loadingStatus={loadingStatus}
               selectedLocation={selectedLocation}
               onLocationChange={(loc, addr) => {
                 setSelectedLocation(loc);
                 setSelectedAddress(addr);
+                setRouteError(null);
               }}
               unit={unit}
               onUnitChange={setUnit}
@@ -262,12 +284,28 @@ export default function App() {
                 </div>
               )}
 
-              {currentRoute?.safeCrossings && currentRoute.safeCrossings.length > 0 && (
+              {protectedCrossingCount > 0 && (
                 <div className="px-2.5 py-1 rounded-full bg-emerald-50/95 dark:bg-emerald-950/90 border border-emerald-300 dark:border-emerald-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span className="font-semibold">
-                    {currentRoute.safeCrossings.length} Controlled {currentRoute.safeCrossings.length === 1 ? 'Crossing' : 'Crossings'}
+                    {protectedCrossingCount} Controlled {protectedCrossingCount === 1 ? 'Crossing' : 'Crossings'}
                   </span>
+                </div>
+              )}
+
+              {uncontrolledCrossingCount > 0 && (
+                <div className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span className="font-semibold">
+                    {uncontrolledCrossingCount} Uncontrolled
+                  </span>
+                </div>
+              )}
+
+              {currentRoute?.safetyFallbackUsed && (
+                <div className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  <span className="font-semibold">Regular Mapping Fallback</span>
                 </div>
               )}
 
@@ -296,6 +334,26 @@ export default function App() {
               isDarkMode={isDarkMode}
             />
           </div>
+
+          {/* Inline Error Banner (replaces alert()) */}
+          {routeError && (
+            <div className="p-3.5 rounded-2xl bg-rose-50/95 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 flex items-start justify-between gap-3 shadow-sm">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">Route Unavailable</div>
+                  <p className="text-[11px] mt-0.5">{routeError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRouteError(null)}
+                className="text-[11px] font-semibold underline cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Technical Warning Alert Banner for MTB */}
           {currentRoute?.technicalWarnings && currentRoute.technicalWarnings.length > 0 && (
@@ -354,7 +412,7 @@ export default function App() {
                   <span className="text-[10px] text-stone-500 uppercase tracking-wider">Safe Crossings</span>
                   <span className="text-base font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    {currentRoute.stats.safeCrossingCount ?? currentRoute.safeCrossings?.length ?? 0} Protected
+                    {protectedCrossingCount} Protected
                   </span>
                 </div>
 
