@@ -1,0 +1,381 @@
+import { ActivityType, SafeCrossing } from '../types/route';
+
+export interface OsmWayInfo {
+  id: number;
+  tags: Record<string, string>;
+  nodes: number[];
+}
+
+export interface SafeCrossingNode {
+  lat: number;
+  lng: number;
+  type: 'traffic_signals' | 'stop' | 'marked_crossing';
+  name?: string;
+  roadName?: string;
+}
+
+export interface WayPolicyClassification {
+  isMotorwayOrTrunk: boolean;
+  isFastRoad: boolean;
+  isUnpaved: boolean;
+  isSidewalk: boolean;
+  terrainBucket: 'greenway' | 'trail' | 'bike_lane' | 'quiet_street' | 'main_road' | 'other';
+  surfaceLabel: string;
+}
+
+export interface RouteTagAuditResult {
+  hasProhibitedRamps: boolean;
+  hasHighSpeedRoad: boolean;
+  hasUnpavedTrail: boolean;
+  crossings: SafeCrossing[];
+  terrainFocus: string;
+  surfaceType: string;
+  auditedWayCount: number;
+}
+
+const EARTH_RADIUS_M = 6371000;
+
+function distMeters(a: [number, number], b: [number, number]): number {
+  const lat1 = (a[0] * Math.PI) / 180;
+  const lat2 = (b[0] * Math.PI) / 180;
+  const dLat = ((b[0] - a[0]) * Math.PI) / 180;
+  const dLng = ((b[1] - a[1]) * Math.PI) / 180;
+  const x =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return EARTH_RADIUS_M * (2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x)));
+}
+
+/**
+ * Parses OSM maxspeed tag to km/h equivalent and checks if it exceeds 30 mph (48 km/h).
+ */
+export function isMaxSpeedOver30Mph(maxspeedRaw?: string): boolean | null {
+  if (!maxspeedRaw) return null;
+  const s = maxspeedRaw.trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'none' || s === 'signals' || s === 'variable') return true;
+
+  const numMatch = s.match(/^(\d+(?:\.\d+)?)/);
+  if (!numMatch) return null;
+  const val = parseFloat(numMatch[1]);
+  if (!Number.isFinite(val)) return null;
+
+  if (s.includes('mph')) {
+    return val > 30;
+  }
+  // Metric km/h or bare numeric OSM tag (standard OSM convention is km/h)
+  return val > 48;
+}
+
+/**
+ * Classifies an OSM way using its real tags (C-5), never guessing from street names.
+ */
+export function classifyOsmWayTags(tags: Record<string, string> = {}): WayPolicyClassification {
+  const hwy = (tags.highway || '').toLowerCase();
+  const surface = (tags.surface || '').toLowerCase();
+  const tracktype = (tags.tracktype || '').toLowerCase();
+  const footway = (tags.footway || '').toLowerCase();
+
+  const isMotorwayOrTrunk = /^(motorway|motorway_link|trunk|trunk_link)$/.test(hwy);
+
+  const speedOver30 = isMaxSpeedOver30Mph(tags.maxspeed);
+  const isUnpostedMainRoad = /^(primary|primary_link|secondary|secondary_link)$/.test(hwy) && speedOver30 === null;
+  const isFastRoad = isMotorwayOrTrunk || speedOver30 === true || isUnpostedMainRoad;
+
+  const explicitPaved = /^(paved|asphalt|concrete|concrete:plates|concrete:lanes|paving_stones|sett|chipseal)$/.test(
+    surface
+  );
+  const explicitUnpaved = /^(unpaved|dirt|gravel|fine_gravel|compacted|ground|earth|sand|mud|grass|wood|pebblestone|cobblestone|rock)$/.test(
+    surface
+  );
+  const isUnpaved =
+    explicitUnpaved ||
+    (/^(track|bridleway)$/.test(hwy) && !explicitPaved) ||
+    (hwy === 'path' && !explicitPaved) ||
+    /^grade[2-5]$/.test(tracktype);
+
+  const isSidewalk =
+    footway === 'sidewalk' ||
+    footway === 'crossing' ||
+    footway === 'traffic_island' ||
+    footway === 'access_aisle';
+
+  let terrainBucket: WayPolicyClassification['terrainBucket'] = 'other';
+  if (
+    hwy === 'cycleway' ||
+    (hwy === 'path' && explicitPaved) ||
+    (tags.name && /greenbelt|greenway|riverwalk|esplanade|bike path/i.test(tags.name))
+  ) {
+    terrainBucket = 'greenway';
+  } else if (/^(path|track|bridleway|footway)$/.test(hwy) && !isSidewalk) {
+    terrainBucket = isUnpaved ? 'trail' : 'greenway';
+  } else if (tags.cycleway && tags.cycleway !== 'no') {
+    terrainBucket = 'bike_lane';
+  } else if (/^(residential|living_street|unclassified|tertiary|tertiary_link|service)$/.test(hwy)) {
+    terrainBucket = 'quiet_street';
+  } else if (/^(primary|primary_link|secondary|secondary_link)$/.test(hwy)) {
+    terrainBucket = 'main_road';
+  }
+
+  let surfaceLabel = 'paved road';
+  if (surface) {
+    surfaceLabel = surface.replace(/_/g, ' ');
+  } else if (isUnpaved) {
+    surfaceLabel = 'unpaved trail';
+  } else if (hwy === 'cycleway' || terrainBucket === 'greenway') {
+    surfaceLabel = 'paved path';
+  }
+
+  return {
+    isMotorwayOrTrunk,
+    isFastRoad,
+    isUnpaved,
+    isSidewalk,
+    terrainBucket,
+    surfaceLabel,
+  };
+}
+
+/**
+ * Checks whether an individual OSM way is allowed for the activity as a travel corridor.
+ */
+export function isWayAllowedForActivity(
+  tags: Record<string, string> = {},
+  activity: ActivityType
+): boolean {
+  const cls = classifyOsmWayTags(tags);
+  if (cls.isMotorwayOrTrunk || cls.isFastRoad) return false;
+  if ((activity === 'road_bike' || activity === 'bike') && cls.isUnpaved) return false;
+  if (activity !== 'hike' && cls.isSidewalk) return false;
+  return true;
+}
+
+/**
+ * Audits a routed path's actual OSM node-to-way mapping (from OSRM `annotations=nodes` + Overpass `way(bn)`).
+ * Distinguishes perpendicular crossings of fast roads (allowed, flagged protected vs uncontrolled)
+ * from traveling along fast roads, motorways, or unpaved trails.
+ */
+export function evaluateRouteWayTags(
+  routeNodeIds: number[],
+  waysById: Map<number, OsmWayInfo>,
+  waysByNodeId: Map<number, OsmWayInfo[]>,
+  nodeCoordsById: Map<number, [number, number]>,
+  activity: ActivityType,
+  safeCrossingNodes: SafeCrossingNode[]
+): RouteTagAuditResult {
+  if (routeNodeIds.length < 2 || waysByNodeId.size === 0) {
+    return {
+      hasProhibitedRamps: false,
+      hasHighSpeedRoad: false,
+      hasUnpavedTrail: false,
+      crossings: [],
+      terrainFocus: 'OSM Road Network',
+      surfaceType: 'Tag audit pending',
+      auditedWayCount: 0,
+    };
+  }
+
+  let hasProhibitedRamps = false;
+  let hasHighSpeedRoad = false;
+  let hasUnpavedTrail = false;
+  const crossings: SafeCrossing[] = [];
+
+  const terrainMeters = new Map<string, number>();
+  const surfaceMeters = new Map<string, number>();
+  const seenWays = new Set<number>();
+
+  interface SegmentInfo {
+    fromId: number;
+    toId: number;
+    lengthM: number;
+    midCoord: [number, number] | null;
+    sharedWay: OsmWayInfo | null;
+    classification: WayPolicyClassification | null;
+  }
+
+  const segments: SegmentInfo[] = [];
+
+  for (let i = 0; i < routeNodeIds.length - 1; i++) {
+    const a = routeNodeIds[i];
+    const b = routeNodeIds[i + 1];
+    if (a === b) continue;
+
+    const coordA = nodeCoordsById.get(a);
+    const coordB = nodeCoordsById.get(b);
+    const lengthM = coordA && coordB ? distMeters(coordA, coordB) : 15;
+    const midCoord: [number, number] | null =
+      coordA && coordB ? [(coordA[0] + coordB[0]) / 2, (coordA[1] + coordB[1]) / 2] : coordA || coordB || null;
+
+    const waysA = waysByNodeId.get(a) || [];
+    const waysB = waysByNodeId.get(b) || [];
+    const waysBSet = new Set(waysB.map((w) => w.id));
+    const shared = waysA.filter((w) => waysBSet.has(w.id));
+
+    // Prefer the most permissive/specific non-motorway shared way if multiple exist,
+    // otherwise check the first shared way.
+    let chosen: OsmWayInfo | null = null;
+    if (shared.length > 0) {
+      chosen =
+        shared.find((w) => !classifyOsmWayTags(w.tags).isFastRoad) || shared[0];
+    } else {
+      const combined = [...waysA, ...waysB];
+      chosen =
+        combined.find((w) => !classifyOsmWayTags(w.tags).isFastRoad) ||
+        combined[0] ||
+        null;
+    }
+
+    const cls = chosen ? classifyOsmWayTags(chosen.tags) : null;
+    if (chosen) seenWays.add(chosen.id);
+
+    segments.push({
+      fromId: a,
+      toId: b,
+      lengthM,
+      midCoord,
+      sharedWay: chosen,
+      classification: cls,
+    });
+  }
+
+  // Group contiguous fast-road segments to separate perpendicular crossings (<= 40m) from riding along fast roads
+  let idx = 0;
+  while (idx < segments.length) {
+    const seg = segments[idx];
+    const cls = seg.classification;
+
+    if (cls?.isMotorwayOrTrunk) {
+      hasProhibitedRamps = true;
+    }
+
+    if ((activity === 'road_bike' || activity === 'bike') && cls?.isUnpaved) {
+      hasUnpavedTrail = true;
+    }
+
+    if (cls) {
+      const bucketLabel =
+        cls.terrainBucket === 'greenway'
+          ? 'greenways'
+          : cls.terrainBucket === 'trail'
+          ? 'trails'
+          : cls.terrainBucket === 'bike_lane'
+          ? 'bike lanes'
+          : cls.terrainBucket === 'quiet_street'
+          ? 'quiet streets'
+          : cls.terrainBucket === 'main_road'
+          ? 'main roads'
+          : 'other';
+
+      terrainMeters.set(bucketLabel, (terrainMeters.get(bucketLabel) || 0) + seg.lengthM);
+      surfaceMeters.set(cls.surfaceLabel, (surfaceMeters.get(cls.surfaceLabel) || 0) + seg.lengthM);
+    }
+
+    if (cls?.isFastRoad && !cls.isMotorwayOrTrunk) {
+      let runEnd = idx;
+      let runDistM = seg.lengthM;
+      while (
+        runEnd + 1 < segments.length &&
+        segments[runEnd + 1].classification?.isFastRoad &&
+        !segments[runEnd + 1].classification?.isMotorwayOrTrunk
+      ) {
+        runEnd++;
+        runDistM += segments[runEnd].lengthM;
+      }
+
+      if (runDistM > 40 || runEnd - idx + 1 >= 3) {
+        hasHighSpeedRoad = true;
+      } else if (seg.midCoord) {
+        // Brief perpendicular crossing of a fast/main road (allowed by C-5; verify C-1 crossing protection)
+        const crossingPt = seg.midCoord;
+        let matchedNode: SafeCrossingNode | null = null;
+        let bestDist = Infinity;
+        for (const sc of safeCrossingNodes) {
+          const d = distMeters(crossingPt, [sc.lat, sc.lng]);
+          if (d <= 55 && d < bestDist) {
+            bestDist = d;
+            matchedNode = sc;
+          }
+        }
+
+        const roadName = seg.sharedWay?.tags?.name || seg.sharedWay?.tags?.ref || 'Main Road';
+        const alreadyRecorded = crossings.some((c) => distMeters([c.lat, c.lng], crossingPt) <= 35);
+
+        if (!alreadyRecorded) {
+          if (matchedNode) {
+            crossings.push({
+              lat: matchedNode.lat,
+              lng: matchedNode.lng,
+              type: matchedNode.type,
+              name: matchedNode.name || `${roadName} Protected Crossing`,
+              roadName,
+            });
+          } else {
+            crossings.push({
+              lat: crossingPt[0],
+              lng: crossingPt[1],
+              type: 'uncontrolled',
+              name: `${roadName} Uncontrolled Crossing`,
+              roadName,
+            });
+          }
+        }
+      }
+
+      idx = runEnd + 1;
+    } else {
+      idx++;
+    }
+  }
+
+  // Also include protected crossings passed along safe streets when adjacent to any main/secondary way
+  for (const seg of segments) {
+    if (!seg.midCoord) continue;
+    const nodeWays = [
+      ...(waysByNodeId.get(seg.fromId) || []),
+      ...(waysByNodeId.get(seg.toId) || []),
+    ];
+    const touchesMainRoad = nodeWays.some((w) => classifyOsmWayTags(w.tags).isFastRoad);
+    if (!touchesMainRoad) continue;
+
+    for (const sc of safeCrossingNodes) {
+      if (distMeters(seg.midCoord, [sc.lat, sc.lng]) <= 35) {
+        const exists = crossings.some((c) => distMeters([c.lat, c.lng], [sc.lat, sc.lng]) <= 35);
+        if (!exists) {
+          const mainWay = nodeWays.find((w) => classifyOsmWayTags(w.tags).isFastRoad);
+          const roadName = mainWay?.tags?.name || mainWay?.tags?.ref || sc.roadName || 'Main Road';
+          crossings.push({
+            lat: sc.lat,
+            lng: sc.lng,
+            type: sc.type,
+            name: sc.name || `${roadName} Protected Crossing`,
+            roadName,
+          });
+        }
+      }
+    }
+  }
+
+  const formatBreakdown = (map: Map<string, number>, fallback: string): string => {
+    const total = Array.from(map.values()).reduce((a, b) => a + b, 0);
+    if (total <= 0) return fallback;
+    const parts = Array.from(map.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([label, m]) => ({ label, pct: Math.round((m / total) * 100) }))
+      .filter((p) => p.pct >= 3)
+      .slice(0, 3)
+      .map((p) => `${p.pct}% ${p.label}`);
+    return parts.length > 0 ? parts.join(' · ') : fallback;
+  };
+
+  void waysById;
+
+  return {
+    hasProhibitedRamps,
+    hasHighSpeedRoad,
+    hasUnpavedTrail,
+    crossings,
+    terrainFocus: formatBreakdown(terrainMeters, 'OSM Road Network'),
+    surfaceType: formatBreakdown(surfaceMeters, 'Paved Road Layout'),
+    auditedWayCount: seenWays.size,
+  };
+}
