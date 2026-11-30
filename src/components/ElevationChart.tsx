@@ -17,6 +17,8 @@ interface ElevationChartProps {
   unit: DistanceUnit;
   onHoverPoint: (point: ElevationPoint | null) => void;
   hoveredPoint: ElevationPoint | null;
+  /** False when the route exists but real elevation could not be loaded. */
+  elevationAvailable?: boolean;
 }
 
 export const ElevationChart: React.FC<ElevationChartProps> = ({
@@ -25,7 +27,17 @@ export const ElevationChart: React.FC<ElevationChartProps> = ({
   unit,
   onHoverPoint,
   hoveredPoint,
+  elevationAvailable = true,
 }) => {
+  if (profile && profile.length > 0 && !elevationAvailable) {
+    return (
+      <div className="w-full h-44 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] flex flex-col items-center justify-center gap-1 px-6 text-center text-stone-500 dark:text-stone-400 text-xs shadow-sm">
+        <span className="font-semibold text-stone-700 dark:text-stone-300">Elevation data couldn&apos;t be loaded</span>
+        <span>The elevation service didn&apos;t respond. Your route is fine. Generate again to retry.</span>
+      </div>
+    );
+  }
+
   if (!profile || profile.length === 0) {
     return (
       <div className="w-full h-44 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] flex items-center justify-center text-stone-400 dark:text-stone-500 text-xs shadow-sm">
