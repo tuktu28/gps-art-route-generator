@@ -23,17 +23,18 @@ export interface RouteStats {
   elevationLossM: number;
   estimatedDurationMinutes: number;
   estimatedCalories: number;
-  confidenceScore?: number; // for GPS Art matching
+  confidenceScore?: number; // real fit score for GPS Art matching
   turnCount: number;
   highestPointM: number;
   lowestPointM: number;
   safeCrossingCount?: number;
+  uncontrolledCrossingCount?: number;
 }
 
 export interface SafeCrossing {
   lat: number;
   lng: number;
-  type: 'traffic_signals' | 'stop' | 'marked_crossing';
+  type: 'traffic_signals' | 'stop' | 'marked_crossing' | 'uncontrolled';
   name?: string;
   roadName?: string;
 }
@@ -46,16 +47,6 @@ export interface TechnicalSegmentWarning {
   description: string;
 }
 
-export interface PrivacyMaskInfo {
-  applied: boolean;
-  strategy: 'truncate_500m' | 'jitter_500m' | 'none';
-  originalStart: LatLng;
-  maskedStart: LatLng;
-  originalEnd: LatLng;
-  maskedEnd: LatLng;
-  bufferRadiusMeters: number;
-}
-
 export interface GeneratedRoute {
   id: string;
   name: string;
@@ -65,32 +56,35 @@ export interface GeneratedRoute {
   coordinates: [number, number][]; // [lat, lng] array for Leaflet
   elevationProfile: ElevationPoint[];
   stats: RouteStats;
-  privacy: PrivacyMaskInfo;
   safeCrossings?: SafeCrossing[];
   technicalWarnings?: TechnicalSegmentWarning[];
   gravelFallbackUsed?: boolean;
+  safetyFallbackUsed?: boolean;
   terrainFocus?: string;
   surfaceType?: string;
   createdAt: string;
   startingAddress: string;
+  startLocation?: LatLng;
 }
 
-export interface SavedRoute extends GeneratedRoute {
-  userId?: string;
-  isFavorite?: boolean;
-  notes?: string;
-}
-
-export interface NominatimResult {
-  place_id: number;
-  lat: string;
-  lon: string;
-  display_name: string;
-  type: string;
-}
-
-export interface ApiConfiguration {
-  openRouteServiceKey?: string;
-  fastApiEndpointUrl?: string;
-  sentryDsn?: string;
+export interface PhotonFeature {
+  geometry: {
+    type: 'Point';
+    coordinates: [number, number]; // [lng, lat]
+  };
+  properties: {
+    osm_id?: number;
+    osm_type?: string;
+    name?: string;
+    housenumber?: string;
+    street?: string;
+    district?: string;
+    city?: string;
+    town?: string;
+    village?: string;
+    county?: string;
+    state?: string;
+    postcode?: string;
+    country?: string;
+  };
 }
