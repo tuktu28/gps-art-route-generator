@@ -27,7 +27,10 @@ export function formatOverpassBbox(
   return `${south},${west},${north},${east}`;
 }
 
-const MIRROR_COOLDOWN_MS = 5 * 60 * 1000;
+// A mirror that times out is usually just busy; a 5-minute lockout used to bench ALL mirrors
+// after a few slow queries, so every trail lookup and tag check then failed instantly.
+const MIRROR_COOLDOWN_MS = 90 * 1000; // HTTP errors / bad responses
+const MIRROR_TIMEOUT_COOLDOWN_MS = 20 * 1000; // client-side timeouts
 let lastWorkingOverpassMirror: string | null = null;
 const mirrorCooldownUntil = new Map<string, number>();
 
@@ -39,9 +42,15 @@ export function resetThrottleForTests(): void {
 
 export function getOrderedOverpassMirrors(): string[] {
   const now = Date.now();
-  const healthy = OVERPASS_MIRRORS.filter(
+  let healthy = OVERPASS_MIRRORS.filter(
     (mirror) => (mirrorCooldownUntil.get(mirror) ?? 0) <= now
   );
+  // Never give up just because every mirror is cooling down: try the one that recovers soonest.
+  if (healthy.length === 0) {
+    healthy = [...OVERPASS_MIRRORS].sort(
+      (a, b) => (mirrorCooldownUntil.get(a) ?? 0) - (mirrorCooldownUntil.get(b) ?? 0)
+    );
+  }
   if (!lastWorkingOverpassMirror || !healthy.includes(lastWorkingOverpassMirror)) {
     return healthy;
   }
@@ -124,7 +133,7 @@ export async function queryOverpassJson(
         return data;
       } catch {
         clearTimeout(timeoutId);
-        mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
+        mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_TIMEOUT_COOLDOWN_MS);
         if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
       }
     }
