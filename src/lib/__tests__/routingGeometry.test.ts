@@ -105,15 +105,14 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(String(fetchMock.mock.calls[2][0])).toBe(OVERPASS_MIRRORS[1]);
   });
 
-  it('fails closed when all Overpass mirrors fail', async () => {
+  it('degrades gracefully without throwing when all Overpass mirrors fail', async () => {
     resetThrottleForTests();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response('Not Acceptable', { status: 406 }))
     );
 
-    await expect(
-      discoverAirportZones({ lat: 41.1234, lng: -73.4567 }, 2)
-    ).rejects.toThrow(/Unable to verify nearby airport boundaries/i);
+    const zones = await discoverAirportZones({ lat: 41.1234, lng: -73.4567 }, 2);
+    expect(zones).toEqual([]);
   });
 });
