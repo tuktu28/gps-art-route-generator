@@ -27,36 +27,64 @@ export function formatOverpassBbox(
   return `${south},${west},${north},${east}`;
 }
 
+const MIRROR_COOLDOWN_MS = 5 * 60 * 1000;
 let lastWorkingOverpassMirror: string | null = null;
+const mirrorCooldownUntil = new Map<string, number>();
 
 export function resetThrottleForTests(): void {
   nextSlot.clear();
+  mirrorCooldownUntil.clear();
   lastWorkingOverpassMirror = null;
 }
 
 export function getOrderedOverpassMirrors(): string[] {
-  if (!lastWorkingOverpassMirror) return OVERPASS_MIRRORS;
+  const now = Date.now();
+  const healthy = OVERPASS_MIRRORS.filter(
+    (mirror) => (mirrorCooldownUntil.get(mirror) ?? 0) <= now
+  );
+  if (!lastWorkingOverpassMirror || !healthy.includes(lastWorkingOverpassMirror)) {
+    return healthy;
+  }
   return [
     lastWorkingOverpassMirror,
-    ...OVERPASS_MIRRORS.filter((mirror) => mirror !== lastWorkingOverpassMirror),
+    ...healthy.filter((mirror) => mirror !== lastWorkingOverpassMirror),
   ];
 }
 
 export async function queryOverpassJson(
   queryBody: string,
-  options: { timeoutMs?: number; passes?: number; requireElements?: boolean } = {}
+  options: {
+    timeoutMs?: number;
+    passes?: number;
+    requireElements?: boolean;
+    totalBudgetMs?: number;
+  } = {}
 ): Promise<any | null> {
-  const timeoutMs = options.timeoutMs ?? 10500;
+  const timeoutMs = options.timeoutMs ?? 4500;
   const passes = options.passes ?? 1;
+  const totalBudgetMs = options.totalBudgetMs ?? 7000;
+  const deadline = Date.now() + totalBudgetMs;
 
   for (let pass = 0; pass < passes; pass++) {
+    if (Date.now() >= deadline - 750) break;
     if (pass > 0) {
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const pauseMs = Math.min(800, Math.max(0, deadline - Date.now() - 750));
+      if (pauseMs <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, pauseMs));
     }
 
-    for (const endpoint of getOrderedOverpassMirrors()) {
+    const mirrors = getOrderedOverpassMirrors();
+    if (mirrors.length === 0) return null;
+
+    for (const endpoint of mirrors) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 750) return null;
+
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      const timeoutId = setTimeout(
+        () => controller.abort(),
+        Math.min(timeoutMs, remainingMs)
+      );
       try {
         const res = await throttledFetch(
           endpoint,
@@ -75,12 +103,14 @@ export async function queryOverpassJson(
         clearTimeout(timeoutId);
 
         if (!res.ok) {
+          mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
           if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
           continue;
         }
 
         const data = await res.json();
         if (!Array.isArray(data?.elements)) {
+          mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
           if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
           continue;
         }
@@ -89,10 +119,12 @@ export async function queryOverpassJson(
           continue;
         }
 
+        mirrorCooldownUntil.delete(endpoint);
         lastWorkingOverpassMirror = endpoint;
         return data;
       } catch {
         clearTimeout(timeoutId);
+        mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
         if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
       }
     }
