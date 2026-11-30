@@ -453,6 +453,7 @@ export default function App() {
           {/* Bottom Synced Elevation Chart */}
           <ElevationChart
             profile={currentRoute?.elevationProfile || []}
+            elevationAvailable={currentRoute?.elevationAvailable !== false}
             stats={
               currentRoute?.stats || {
                 distanceKm: 0,
