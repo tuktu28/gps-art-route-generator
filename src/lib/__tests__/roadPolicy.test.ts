@@ -133,4 +133,41 @@ describe('roadPolicy speed and surface rules (C-1, C-5)', () => {
     const audit = evaluateRouteWayTags([1, 2, 3, 4], waysById, waysByNodeId, nodeCoordsById, 'road_bike', []);
     expect(audit.hasHighSpeedRoad).toBe(true);
   });
+
+  it('flags untagged footways, bad smoothness, and crushed limestone as unpaved for road_bike and captures unpavedPoints', () => {
+    expect(isWayAllowedForActivity({ highway: 'footway' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'footway', surface: 'asphalt' }, 'road_bike')).toBe(true);
+    expect(isWayAllowedForActivity({ highway: 'service', smoothness: 'bad' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'cycleway', surface: 'crushed_limestone' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'footway' }, 'run')).toBe(true);
+
+    const pavedWay: OsmWayInfo = {
+      id: 10,
+      tags: { highway: 'residential', surface: 'asphalt', name: 'Oak Ave' },
+      nodes: [1, 2],
+    };
+    const dirtTrack: OsmWayInfo = {
+      id: 11,
+      tags: { highway: 'track', name: 'Canal Maintenance Track' },
+      nodes: [2, 3],
+    };
+    const waysById = new Map<number, OsmWayInfo>([
+      [10, pavedWay],
+      [11, dirtTrack],
+    ]);
+    const waysByNodeId = new Map<number, OsmWayInfo[]>([
+      [1, [pavedWay]],
+      [2, [pavedWay, dirtTrack]],
+      [3, [dirtTrack]],
+    ]);
+    const nodeCoordsById = new Map<number, [number, number]>([
+      [1, [40.0, -105.0]],
+      [2, [40.001, -105.0]],
+      [3, [40.002, -105.0]],
+    ]);
+
+    const audit = evaluateRouteWayTags([1, 2, 3], waysById, waysByNodeId, nodeCoordsById, 'road_bike', []);
+    expect(audit.hasUnpavedTrail).toBe(true);
+    expect(audit.unpavedPoints?.length).toBeGreaterThan(0);
+  });
 });

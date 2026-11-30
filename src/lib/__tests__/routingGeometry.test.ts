@@ -12,6 +12,7 @@ import {
   eliminateSpursAndInAndOuts,
   enforceDistanceTolerance,
   fetchRealRoadPath,
+  isLikelyUnpavedRoadBikeStep,
   minimizeMicroTurns,
 } from '../routingEngine';
 
@@ -208,5 +209,23 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(res).not.toBeNull();
     expect(res?.routeNodeIds).toEqual([11, 22, 33]);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects unpaved road_bike steps from pushing-bike mode, trail names, and slow unnamed off-road speeds', () => {
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'pushing bike', name: 'Canal Path', distance: 80, duration: 40 }, 'road_bike')
+    ).toBe(true);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Dirt Fire Road', distance: 200, duration: 50 }, 'road_bike')
+    ).toBe(true);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: '', distance: 120, duration: 60, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(true);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Main St', distance: 400, duration: 85, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(false);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'pushing bike', name: 'Trail', distance: 80, duration: 40 }, 'mountain_bike')
+    ).toBe(false);
   });
 });
