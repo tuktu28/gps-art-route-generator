@@ -8,8 +8,10 @@ import {
 import {
   calculateTotalDistanceKm,
   discoverAirportZones,
+  discoverCorridorAndCrossingContext,
   eliminateSpursAndInAndOuts,
   enforceDistanceTolerance,
+  fetchRealRoadPath,
   minimizeMicroTurns,
 } from '../routingEngine';
 
@@ -105,14 +107,106 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(String(fetchMock.mock.calls[2][0])).toBe(OVERPASS_MIRRORS[1]);
   });
 
-  it('degrades gracefully without throwing when all Overpass mirrors fail', async () => {
+  it('degrades gracefully without throwing when all Overpass mirrors fail and cools down failing mirrors', async () => {
     resetThrottleForTests();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('Not Acceptable', { status: 406 }))
-    );
+    const fetchMock = vi.fn(async () => new Response('Not Acceptable', { status: 406 }));
+    vi.stubGlobal('fetch', fetchMock);
 
     const zones = await discoverAirportZones({ lat: 41.1234, lng: -73.4567 }, 2);
     expect(zones).toEqual([]);
+    expect(getOrderedOverpassMirrors()).toEqual([]);
+
+    const callsAfterFirstFailure = fetchMock.mock.calls.length;
+    const secondTry = await queryOverpassJson('[out:json];node(1);out;', { timeoutMs: 2000 });
+    expect(secondTry).toBeNull();
+    expect(fetchMock.mock.calls.length).toBe(callsAfterFirstFailure);
+  });
+
+  it('fetches corridors and safe crossings together in one Overpass request', async () => {
+    resetThrottleForTests();
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          elements: [
+            {
+              type: 'way',
+              id: 501,
+              tags: { highway: 'cycleway', name: 'River Greenway', surface: 'asphalt' },
+              geometry: [
+                { lat: 40.002, lon: -105.002 },
+                { lat: 40.005, lon: -105.002 },
+              ],
+            },
+            {
+              type: 'node',
+              id: 901,
+              lat: 40.003,
+              lon: -105.001,
+              tags: { highway: 'traffic_signals', name: 'Main St Signal' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const ctx = await discoverCorridorAndCrossingContext(
+      { lat: 40.0, lng: -105.0 },
+      2,
+      'run',
+      []
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ctx.corridors).toHaveLength(1);
+    expect(ctx.corridors[0].type).toBe('greenway');
+    expect(ctx.safeCrossingNodes).toHaveLength(1);
+    expect(ctx.safeCrossingNodes[0].type).toBe('traffic_signals');
+  });
+
+  it('skips per-pass Overpass tag audits when skipOverpassAudit is true while capturing routeNodeIds', async () => {
+    resetThrottleForTests();
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('routing.openstreetmap.de')) {
+        return new Response(
+          JSON.stringify({
+            code: 'Ok',
+            routes: [
+              {
+                geometry: {
+                  coordinates: [
+                    [-105.0, 40.0],
+                    [-105.0, 40.005],
+                    [-104.995, 40.005],
+                  ],
+                },
+                legs: [
+                  {
+                    annotation: { nodes: [11, 22, 33] },
+                    steps: [{ name: 'Oak St', maneuver: { type: 'depart' } }],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected Overpass call: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchRealRoadPath(
+      [
+        [40.0, -105.0],
+        [40.005, -104.995],
+      ],
+      'run',
+      { skipOverpassAudit: true }
+    );
+    expect(res).not.toBeNull();
+    expect(res?.routeNodeIds).toEqual([11, 22, 33]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
