@@ -96,11 +96,29 @@ export function classifyOsmWayTags(tags: Record<string, string> = {}): WayPolicy
     tags['4wd_only'] === 'yes' ||
     tags.informal === 'yes';
 
+  const serviceTag = (tags.service || '').toLowerCase();
+  const accessTag = (tags.motor_vehicle || tags.access || '').toLowerCase();
+  const wayName = (tags.name || '').toLowerCase();
+  const isUnpavedServiceRoad =
+    hwy === 'service' &&
+    !explicitPaved &&
+    (/^(emergency_access|alley)$/.test(serviceTag) ||
+      /^(private|agricultural|forestry|no)$/.test(accessTag) ||
+      /\b(canal|ditch|levee|utility|maintenance|access|fire|trail|path|dirt|gravel|unpaved)\b/i.test(
+        wayName
+      ));
+  const isUnpavedNamedCycleway =
+    hwy === 'cycleway' &&
+    !explicitPaved &&
+    /\b(canal|ditch|levee|towpath|trail|dirt|gravel|unpaved)\b/i.test(wayName);
+
   const isUnpaved =
     explicitUnpaved ||
     isBadSmoothness ||
     isOffroadTag ||
-    (/^(track|bridleway)$/.test(hwy) && !explicitPaved) ||
+    isUnpavedServiceRoad ||
+    isUnpavedNamedCycleway ||
+    (/^(track|bridleway|road|steps)$/.test(hwy) && !explicitPaved) ||
     (hwy === 'path' && !explicitPaved) ||
     (hwy === 'footway' && !explicitPaved) ||
     /^grade[2-5]$/.test(tracktype) ||

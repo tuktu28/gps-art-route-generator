@@ -409,6 +409,7 @@ export async function generateRoadGpsArtRoute(params: {
   ) => Promise<GpsArtRouteCandidateResult | null>;
   isInAirportBoundary?: (pt: [number, number]) => boolean;
   preloadedSegments?: RoadSegment[];
+  variantIndex?: number;
 }): Promise<GpsArtResult> {
   const {
     start,
@@ -419,6 +420,7 @@ export async function generateRoadGpsArtRoute(params: {
     routeWaypointsFn,
     isInAirportBoundary,
     preloadedSegments,
+    variantIndex = 0,
   } = params;
 
   const clean = text.trim().toUpperCase() || 'RUN';
@@ -440,14 +442,19 @@ export async function generateRoadGpsArtRoute(params: {
 
   // Dominant grid direction; D3 allows ±15° rotation around grid direction
   const gridAngleDeg = measureDominantGridBearingDeg(segments);
-  const angleCandidates = [gridAngleDeg, gridAngleDeg - 12, gridAngleDeg + 12];
+  const baseAngles = [gridAngleDeg, gridAngleDeg - 12, gridAngleDeg + 12];
+  const angleShift = variantIndex % baseAngles.length;
+  const angleCandidates = [
+    ...baseAngles.slice(angleShift),
+    ...baseAngles.slice(0, angleShift),
+  ];
   const scaleMultipliers = [0.8, 1.0, 1.22];
 
   // Try start pin first, plus nearby shifts up to ~750m (~0.5 mi) if street grid fits better
   const latRad = (start.lat * Math.PI) / 180;
   const mPerDegLat = 111132;
   const mPerDegLng = 111320 * Math.cos(latRad);
-  const offsetsM: [number, number][] = [
+  const baseOffsetsM: [number, number][] = [
     [0, 0],
     [350, 0],
     [-350, 0],
@@ -455,6 +462,19 @@ export async function generateRoadGpsArtRoute(params: {
     [0, -350],
     [650, 350],
     [-650, -350],
+  ];
+  const activityOffsetShift =
+    activity === 'road_bike' || activity === 'bike'
+      ? 1
+      : activity === 'mountain_bike'
+      ? 2
+      : activity === 'hike'
+      ? 3
+      : 0;
+  const offsetShift = (variantIndex + activityOffsetShift) % baseOffsetsM.length;
+  const offsetsM = [
+    ...baseOffsetsM.slice(offsetShift),
+    ...baseOffsetsM.slice(0, offsetShift),
   ];
 
   interface LocalPlacement {
@@ -469,7 +489,8 @@ export async function generateRoadGpsArtRoute(params: {
 
   const placements: LocalPlacement[] = [];
 
-  for (const [oxM, oyM] of offsetsM) {
+  for (let oIdx = 0; oIdx < offsetsM.length; oIdx++) {
+    const [oxM, oyM] = offsetsM[oIdx];
     const anchor: LatLng = {
       lat: start.lat + oyM / mPerDegLat,
       lng: start.lng + oxM / mPerDegLng,
@@ -477,16 +498,23 @@ export async function generateRoadGpsArtRoute(params: {
     if (isInAirportBoundary && isInAirportBoundary([anchor.lat, anchor.lng])) continue;
     const offsetM = Math.hypot(oxM, oyM);
 
-    for (const mult of scaleMultipliers) {
+    for (let mIdx = 0; mIdx < scaleMultipliers.length; mIdx++) {
+      const mult = scaleMultipliers[mIdx];
       const scaleKm = Math.max(0.07, initialScaleKm * mult);
-      for (const angleDeg of angleCandidates) {
+      for (let aIdx = 0; aIdx < angleCandidates.length; aIdx++) {
+        const angleDeg = angleCandidates[aIdx];
         const built = buildGridAlignedWaypoints(clean, anchor, scaleKm, angleDeg);
-        const localScore =
+        const rawScore =
           segments.length > 0
             ? scoreLocalLayoutFit(built.waypoints, segments, offsetM)
             : offsetM === 0
             ? 0.5
-            : 0.3;
+            : 0.35;
+        // Encourage fresh placement/angle on regenerations and distinct activity starts
+        const varietyBonus =
+          variantIndex > 0 || activityOffsetShift > 0
+            ? (oIdx === 0 ? 0.14 : 0) + (aIdx === 0 ? 0.04 : 0)
+            : 0;
 
         placements.push({
           anchor,
@@ -494,7 +522,7 @@ export async function generateRoadGpsArtRoute(params: {
           angleDeg,
           waypoints: built.waypoints,
           letterHeightM: built.letterHeightM,
-          localScore,
+          localScore: rawScore + varietyBonus,
           offsetM,
         });
       }
