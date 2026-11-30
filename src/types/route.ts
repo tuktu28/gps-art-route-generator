@@ -55,6 +55,8 @@ export interface GeneratedRoute {
   gpsArtText?: string;
   coordinates: [number, number][]; // [lat, lng] array for Leaflet
   elevationProfile: ElevationPoint[];
+  /** False when real elevation could not be loaded; the chart then says so instead of drawing 0 m. */
+  elevationAvailable?: boolean;
   stats: RouteStats;
   safeCrossings?: SafeCrossing[];
   technicalWarnings?: TechnicalSegmentWarning[];
