@@ -32,6 +32,21 @@ export interface RouteTagAuditResult {
   terrainFocus: string;
   surfaceType: string;
   auditedWayCount: number;
+  /** Fraction (0–1) of audited length on unpaved paths/tracks/bridleways (MTB trail share). */
+  trailShare?: number;
+  /** Fraction (0–1) of audited length on non-road paths (path/track/bridleway/footway, not sidewalks). */
+  pathShare?: number;
+  /** True when the Overpass tag lookup failed, so the route could NOT be verified. */
+  auditFailed?: boolean;
+}
+
+/** True for non-road ways a hiker or mountain biker would call a trail or path (never sidewalks). */
+export function isOffRoadPathWay(tags: Record<string, string> = {}): boolean {
+  const hwy = (tags.highway || '').toLowerCase();
+  const footway = (tags.footway || '').toLowerCase();
+  if (!/^(path|track|bridleway|footway)$/.test(hwy)) return false;
+  if (/^(sidewalk|crossing|traffic_island|access_aisle)$/.test(footway)) return false;
+  return true;
 }
 
 const EARTH_RADIUS_M = 6371000;
@@ -176,7 +191,8 @@ export function isWayAllowedForActivity(
   const cls = classifyOsmWayTags(tags);
   if (cls.isMotorwayOrTrunk || cls.isFastRoad) return false;
   if ((activity === 'road_bike' || activity === 'bike') && cls.isUnpaved) return false;
-  if (activity !== 'hike' && cls.isSidewalk) return false;
+  // Sidewalks are never a corridor target: they made hikes follow roads (R6) and runs zig-zag (R1).
+  if (cls.isSidewalk) return false;
   return true;
 }
 
@@ -214,6 +230,9 @@ export function evaluateRouteWayTags(
   const terrainMeters = new Map<string, number>();
   const surfaceMeters = new Map<string, number>();
   const seenWays = new Set<number>();
+  let classifiedLengthM = 0;
+  let trailLengthM = 0;
+  let pathLengthM = 0;
 
   interface SegmentInfo {
     fromId: number;
@@ -305,6 +324,11 @@ export function evaluateRouteWayTags(
 
       terrainMeters.set(bucketLabel, (terrainMeters.get(bucketLabel) || 0) + seg.lengthM);
       surfaceMeters.set(cls.surfaceLabel, (surfaceMeters.get(cls.surfaceLabel) || 0) + seg.lengthM);
+
+      classifiedLengthM += seg.lengthM;
+      const offRoad = seg.sharedWay ? isOffRoadPathWay(seg.sharedWay.tags) : false;
+      if (offRoad) pathLengthM += seg.lengthM;
+      if (offRoad && cls.isUnpaved) trailLengthM += seg.lengthM;
     }
 
     if (cls?.isFastRoad && !cls.isMotorwayOrTrunk) {
@@ -415,5 +439,7 @@ export function evaluateRouteWayTags(
     terrainFocus: formatBreakdown(terrainMeters, 'OSM Road Network'),
     surfaceType: formatBreakdown(surfaceMeters, 'Paved Road Layout'),
     auditedWayCount: seenWays.size,
+    trailShare: classifiedLengthM > 0 ? trailLengthM / classifiedLengthM : 0,
+    pathShare: classifiedLengthM > 0 ? pathLengthM / classifiedLengthM : 0,
   };
 }

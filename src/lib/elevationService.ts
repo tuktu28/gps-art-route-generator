@@ -63,40 +63,20 @@ export async function fetchRealElevationProfile(
     sampleIndices.push(coordinates.length - 1);
   }
 
-  // 3. Query Open-Meteo Elevation API in batches of 80 coordinates
-  const BATCH_SIZE = 80;
+  // 3. Query Open-Meteo Elevation API in batches (max 100 per call; we use 50). Each batch gets
+  //    two attempts. Any failure is reported (console + elevationSource) instead of silently
+  //    becoming a flat 0 m line, which is what made the chart look blank.
+  const BATCH_SIZE = 50;
   const sampledElevations: number[] = [];
   let apiSucceeded = true;
 
-  for (let b = 0; b < sampleIndices.length; b += BATCH_SIZE) {
+  for (let b = 0; b < sampleIndices.length && apiSucceeded; b += BATCH_SIZE) {
     const batchIdx = sampleIndices.slice(b, b + BATCH_SIZE);
-    const lats = batchIdx.map((idx) => coordinates[idx][0].toFixed(5)).join(',');
-    const lngs = batchIdx.map((idx) => coordinates[idx][1].toFixed(5)).join(',');
-    const url = `https://api.open-meteo.com/v1/elevation?latitude=${lats}&longitude=${lngs}`;
-
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      const res = await throttledFetch(url, { signal: controller.signal }, 300, 2);
-      clearTimeout(timeoutId);
-
-      if (!res.ok) {
-        apiSucceeded = false;
-        break;
-      }
-
-      const data = await res.json();
-      if (Array.isArray(data?.elevation) && data.elevation.length === batchIdx.length) {
-        for (const ele of data.elevation) {
-          sampledElevations.push(typeof ele === 'number' && Number.isFinite(ele) ? ele : 0);
-        }
-      } else {
-        apiSucceeded = false;
-        break;
-      }
-    } catch {
+    const batch = await fetchElevationBatch(batchIdx.map((idx) => coordinates[idx]));
+    if (batch) {
+      sampledElevations.push(...batch);
+    } else {
       apiSucceeded = false;
-      break;
     }
   }
 
@@ -199,4 +179,54 @@ export function computeElevationMetrics(
     lowestM: Math.round(lowestM),
     elevationSource,
   };
+}
+
+/**
+ * Fetches one batch of elevations from Open-Meteo, trying twice. Returns null on failure and
+ * logs the reason so a blank chart can be diagnosed from the browser console.
+ */
+export async function fetchElevationBatch(
+  points: [number, number][],
+  attempts: number = 2
+): Promise<number[] | null> {
+  if (points.length === 0) return [];
+  const lats = points.map((p) => p[0].toFixed(5)).join(',');
+  const lngs = points.map((p) => p[1].toFixed(5)).join(',');
+  const url = `https://api.open-meteo.com/v1/elevation?latitude=${lats}&longitude=${lngs}`;
+  let lastReason = 'unknown';
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 9000);
+    try {
+      const res = await throttledFetch(url, { signal: controller.signal }, 300, 1);
+      clearTimeout(timeoutId);
+      if (!res.ok) {
+        let body = '';
+        try {
+          body = (await res.text()).slice(0, 160);
+        } catch {
+          /* ignore */
+        }
+        lastReason = `HTTP ${res.status} ${body}`;
+      } else {
+        const data = await res.json();
+        if (Array.isArray(data?.elevation) && data.elevation.length === points.length) {
+          return data.elevation.map((ele: unknown) =>
+            typeof ele === 'number' && Number.isFinite(ele) ? ele : 0
+          );
+        }
+        lastReason = `unexpected response: ${JSON.stringify(data).slice(0, 160)}`;
+      }
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      lastReason = err?.name === 'AbortError' ? 'timed out after 9 s' : String(err?.message || err);
+    }
+    if (attempt < attempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+    }
+  }
+
+  console.warn(`[Wayline] Elevation lookup failed (Open-Meteo): ${lastReason}`);
+  return null;
 }

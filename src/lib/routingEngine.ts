@@ -288,21 +288,20 @@ export async function discoverAirportZones(
 
 function buildCorridorQueryClauses(activity: ActivityType): string {
   if (activity === 'hike') {
+    // Real trails only: sidewalks/crossings are excluded (they made hikes follow roads), and
+    // nature-reserve outlines are dropped because their boundaries usually run along roads.
     return `
-      way["highway"~"path|track|footway|bridleway"]["highway"!~"living_street|service|construction"]["aeroway"!~"."];
-      relation["route"="hiking"];
+      way["highway"~"^(path|track|bridleway|footway)$"]["footway"!~"sidewalk|crossing|traffic_island|access_aisle"]["foot"!~"no"]["access"!~"private|no"]["aeroway"!~"."];
       node["highway"="trailhead"];
-      way["leisure"="nature_reserve"];
     `;
   }
   if (activity === 'mountain_bike') {
     return `
-      way["highway"~"track|path|bridleway"]["bicycle"!~"no"]["aeroway"!~"."];
-      relation["route"="mtb"];
+      way["highway"~"^(track|path|bridleway)$"]["bicycle"!~"no"]["access"!~"private|no"]["footway"!~"sidewalk|crossing"]["aeroway"!~"."];
+      way["mtb:scale"]["bicycle"!~"no"];
       way["route"="mtb"];
-      way["mtb:scale"];
       node["highway"="trailhead"];
-      way["highway"~"track|path|cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"];
+      way["highway"="cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"];
     `;
   }
   if (activity === 'road_bike' || activity === 'bike') {
@@ -379,7 +378,10 @@ function parseCorridorElements(
       }
     }
 
-    if (minDistM > radiusKm * 1500 || minDistM < 30) continue;
+    const isTrailActivity = activity === 'hike' || activity === 'mountain_bike';
+    // Trails right next to the start pin are the BEST option for hike/MTB, so only drop the
+    // start's own street for road-based activities.
+    if (minDistM > radiusKm * 1500 || (!isTrailActivity && minDistM < 30)) continue;
     if (isPointNearAirportZone(nearestPt, airportZones)) continue;
 
     // Enforce C-5 road tag checks (speed limit, unpaved for road_bike, sidewalk exclusion)
@@ -435,8 +437,10 @@ function parseCorridorElements(
       }
     }
 
-    // Downsample stored geometry to ~16 points along the way for efficient traversal
-    const step = Math.max(1, Math.floor(geomPts.length / 16));
+    // Downsample stored geometry for efficient traversal. Trails keep more points because
+    // waypoints are now placed ON the trail geometry (not just its point nearest the start).
+    const maxGeomPts = isTrailActivity ? 48 : 24;
+    const step = Math.max(1, Math.floor(geomPts.length / maxGeomPts));
     const sampledGeom: [number, number][] = [];
     for (let i = 0; i < geomPts.length; i += step) {
       sampledGeom.push(geomPts[i]);
@@ -459,7 +463,36 @@ function parseCorridorElements(
 
   return Array.from(byWayId.values())
     .sort((a, b) => a.distanceFromStartM - b.distanceFromStartM)
-    .slice(0, 140);
+    .slice(0, activity === 'hike' || activity === 'mountain_bike' ? 260 : 140);
+}
+
+/**
+ * Returns the point on a corridor's real geometry that is closest to `target`.
+ * Previously every corridor was represented only by its point nearest the START pin, so
+ * waypoints landed on trail ends next to roads and the router stayed on streets.
+ */
+export function nearestCorridorPoint(
+  node: CorridorNode,
+  target: [number, number]
+): { pt: [number, number]; distM: number } {
+  const pts = node.geometry && node.geometry.length > 0 ? node.geometry : [[node.lat, node.lng] as [number, number]];
+  let best: [number, number] = pts[0];
+  let bestD = calculateDistanceMeters(target, best);
+  for (let i = 1; i < pts.length; i++) {
+    const d = calculateDistanceMeters(target, pts[i]);
+    if (d < bestD) {
+      bestD = d;
+      best = pts[i];
+    }
+  }
+  return { pt: best, distM: bestD };
+}
+
+/** Corridor types that count as "trail" for an activity (hike / MTB). */
+export function trailTypesForActivity(activity: ActivityType): CorridorNode['type'][] {
+  if (activity === 'mountain_bike') return ['mtb_trail', 'gravel_path', 'trail'];
+  if (activity === 'hike') return ['trail'];
+  return [];
 }
 
 function parseSafeCrossingElements(elements: any[]): SafeCrossingNode[] {
@@ -517,23 +550,31 @@ export async function discoverCorridorAndCrossingContext(
 
   const radiusMeters = Math.min(20000, Math.max(800, Math.round(radiusKm * 1000 * 1.3)));
   const bbox = formatOverpassBbox(center, radiusMeters);
+  // Corridors and crossing nodes are output as SEPARATE sets. Overpass prints nodes before ways,
+  // so the old single `out geom 260` was filled by traffic-signal nodes in any city and the
+  // trails/greenways never made it into the response (MTB & hike then fell back to roads).
+  const isTrailActivity = activity === 'hike' || activity === 'mountain_bike';
+  const corridorLimit = isTrailActivity ? 700 : 450;
   const queryBody = `
-    [out:json][timeout:6][bbox:${bbox}];
+    [out:json][timeout:10][bbox:${bbox}];
     (
       ${buildCorridorQueryClauses(activity)}
+    )->.corr;
+    (
       node["highway"="traffic_signals"];
       node["crossing"="traffic_signals"];
       node["crossing:signals"="yes"];
       node["highway"="stop"]["stop"="all"];
       node["highway"="stop"]["direction"="all"];
       node["highway"="stop"]["all_way"="yes"];
-    );
-    out geom 260;
+    )->.xing;
+    .corr out geom ${corridorLimit};
+    .xing out ${isTrailActivity ? 300 : 600};
   `;
 
   const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 4500,
-    totalBudgetMs: 6500,
+    timeoutMs: 8000,
+    totalBudgetMs: 11000,
     passes: 1,
   });
 
@@ -706,10 +747,12 @@ async function auditRouteNodesViaOverpass(
       out body;
     `;
 
+    // Two passes: a failed audit used to be read as "no unpaved roads", so dirt routes passed
+    // as safe whenever Overpass was slow (fail-open). Now we retry, then report auditFailed.
     const data = await queryOverpassJson(queryBody, {
-      timeoutMs: 4500,
-      totalBudgetMs: 6000,
-      passes: 1,
+      timeoutMs: 6000,
+      totalBudgetMs: 9000,
+      passes: 2,
     });
     if (data) {
       const waysById = new Map<number, OsmWayInfo>();
@@ -746,8 +789,9 @@ async function auditRouteNodesViaOverpass(
       hasUnpavedTrail: false,
       crossings: [],
       terrainFocus: 'OSM Road Network',
-      surfaceType: 'Paved Street Layout',
+      surfaceType: 'Tag check unavailable',
       auditedWayCount: 0,
+      auditFailed: true,
     };
   }
 
@@ -1080,11 +1124,40 @@ export function getFossgisEndpoints(
   ];
 }
 
+/**
+ * Keeps only the OSM node IDs (and leg steps) that fall within the first `maxKm` of the route.
+ * Out & Back routes are routed past the turnaround and then sliced; auditing the unused tail
+ * flagged dirt the rider never touches, which disqualified every clean candidate and let the
+ * distance-closest (often dirty) fallback win.
+ */
+export function trimNodeIdsToDistance(
+  rawCoords: [number, number][],
+  nodeIds: number[],
+  maxKm?: number
+): number[] {
+  if (!maxKm || maxKm <= 0 || nodeIds.length === 0) return nodeIds;
+  // OSRM returns one annotation node per geometry vertex per leg; multi-leg routes repeat the
+  // junction node, so drop consecutive duplicates before aligning with the geometry.
+  const deduped = nodeIds.filter((id, i) => i === 0 || id !== nodeIds[i - 1]);
+  if (deduped.length !== rawCoords.length) return nodeIds; // can't align safely: audit everything
+  nodeIds = deduped;
+  const limitM = maxKm * 1000 + 60;
+  const kept: number[] = [nodeIds[0]];
+  let cumM = 0;
+  for (let i = 1; i < rawCoords.length; i++) {
+    cumM += calculateDistanceMeters(rawCoords[i - 1], rawCoords[i]);
+    if (cumM > limitM) break;
+    kept.push(nodeIds[i]);
+  }
+  return kept;
+}
+
 function inspectOslRouteCandidate(
   route: any,
   activity: ActivityType,
   skipSpurPruning: boolean,
-  airportZones: AirportZone[]
+  airportZones: AirportZone[],
+  auditWithinKm?: number
 ): {
   cleanCoords: [number, number][];
   distKm: number;
@@ -1111,6 +1184,8 @@ function inspectOslRouteCandidate(
   const stepUnpavedPoints: [number, number][] = [];
   const routeNodeIds: number[] = [];
 
+  let stepStartM = 0;
+  const stepLimitM = auditWithinKm && auditWithinKm > 0 ? auditWithinKm * 1000 + 60 : Infinity;
   for (const leg of route.legs || []) {
     if (Array.isArray(leg.annotation?.nodes)) {
       for (const nid of leg.annotation.nodes) {
@@ -1118,6 +1193,10 @@ function inspectOslRouteCandidate(
       }
     }
     for (const step of leg.steps || []) {
+      const thisStepStartM = stepStartM;
+      stepStartM += typeof step.distance === 'number' ? step.distance : 0;
+      // Ignore steps that begin after the part of the route that is actually used.
+      if (thisStepStartM > stepLimitM) continue;
       if (isProhibitedFreewayOrRamp(step)) {
         hasProhibitedRamps = true;
       }
@@ -1152,7 +1231,7 @@ function inspectOslRouteCandidate(
     hasAirportProximity,
     hasStepUnpaved,
     stepUnpavedPoints,
-    routeNodeIds,
+    routeNodeIds: trimNodeIdsToDistance(rawCoords, routeNodeIds, auditWithinKm),
   };
 }
 
@@ -1171,6 +1250,8 @@ export async function fetchRealRoadPath(
     airportZones?: AirportZone[];
     budget?: RoutingBudget;
     skipOverpassAudit?: boolean;
+    /** Only audit/flag the first N km (Out & Back outbound legs are sliced at half distance). */
+    auditWithinKm?: number;
   } = {}
 ): Promise<RealRoadPathResult | null> {
   if (waypoints.length < 2) return null;
@@ -1183,6 +1264,7 @@ export async function fetchRealRoadPath(
     airportZones = [],
     budget,
     skipOverpassAudit = false,
+    auditWithinKm,
   } = options;
 
   const coordString = waypoints
@@ -1217,7 +1299,9 @@ export async function fetchRealRoadPath(
       if (data.code !== 'Ok' || !data.routes || data.routes.length === 0) continue;
 
       const parsedCandidates = data.routes
-        .map((r: any) => inspectOslRouteCandidate(r, activity, skipSpurPruning, airportZones))
+        .map((r: any) =>
+          inspectOslRouteCandidate(r, activity, skipSpurPruning, airportZones, auditWithinKm)
+        )
         .filter((c: any): c is NonNullable<typeof c> => Boolean(c));
 
       if (parsedCandidates.length === 0) continue;
@@ -1252,20 +1336,21 @@ export async function fetchRealRoadPath(
         safeCrossingNodes
       );
 
-      // If Route 0 hit Overpass unpaved ways and an alternative exists, check Route 1
+      // If Route 0 hit unpaved ways (by tags OR step heuristics) and an alternative exists, check it
       if (
         (activity === 'road_bike' || activity === 'bike') &&
-        audit.hasUnpavedTrail &&
+        (audit.hasUnpavedTrail || picked.hasStepUnpaved) &&
         parsedCandidates.length > 1
       ) {
-        for (const alt of parsedCandidates.slice(1)) {
+        for (const alt of parsedCandidates) {
+          if (alt === picked) continue;
           if (alt.hasProhibitedRamps || alt.hasAirportProximity || alt.hasStepUnpaved) continue;
           const altAudit = await auditRouteNodesViaOverpass(
             alt.routeNodeIds,
             activity,
             safeCrossingNodes
           );
-          if (!altAudit.hasUnpavedTrail && !altAudit.hasHighSpeedRoad) {
+          if (!altAudit.auditFailed && !altAudit.hasUnpavedTrail && !altAudit.hasHighSpeedRoad) {
             chosen = alt;
             audit = altAudit;
             break;
@@ -1559,6 +1644,7 @@ function createLoopWaypoints(
 
     if (corridors.length > 0) {
       let closestNode: CorridorNode | null = null;
+      let closestPt: [number, number] | null = null;
       let minWeightedDist = Infinity;
       const isCore = i !== 1 && i !== numPoints - 1;
 
@@ -1572,7 +1658,16 @@ function createLoopWaypoints(
         ) {
           continue;
         }
-        const d = calculateDistanceMeters([theoreticalLat, theoreticalLng], [node.lat, node.lng]);
+        // Hike/MTB: place the waypoint ON the trail near the planned point. Run/road bike keep
+        // their previous (working) behaviour unchanged.
+        const near =
+          activity === 'hike' || activity === 'mountain_bike'
+            ? nearestCorridorPoint(node, [theoreticalLat, theoreticalLng])
+            : {
+                pt: [node.lat, node.lng] as [number, number],
+                distM: calculateDistanceMeters([theoreticalLat, theoreticalLng], [node.lat, node.lng]),
+              };
+        const d = near.distM;
         if (d >= radiusKm * 1000 * 0.7) continue;
 
         let weight = 1.0;
@@ -1611,17 +1706,20 @@ function createLoopWaypoints(
               : node.type === 'quiet_street'
               ? 0.55
               : 2.2;
+        } else if (activity === 'hike') {
+          weight = node.type === 'trail' ? 0.2 : 2.5;
         }
 
         const weightedD = d * weight;
         if (weightedD < minWeightedDist) {
           minWeightedDist = weightedD;
           closestNode = node;
+          closestPt = near.pt;
         }
       }
 
-      if (closestNode) {
-        waypoints.push([closestNode.lat, closestNode.lng]);
+      if (closestNode && closestPt) {
+        waypoints.push(closestPt);
         continue;
       }
     }
@@ -1661,6 +1759,14 @@ export function buildGreenwayTraversalWaypoints(
         c.type === 'bike_lane' ||
         (c.name && /greenbelt|greenway|cycleway|bike path/i.test(c.name))
     );
+  } else if (activity === 'hike' || activity === 'mountain_bike') {
+    // Follow real trails for hikes and MTB (R6)
+    const allowed = trailTypesForActivity(activity);
+    gwNodes = corridors.filter((c) => allowed.includes(c.type));
+    if (activity === 'mountain_bike') {
+      const mtbOnly = gwNodes.filter((c) => c.type === 'mtb_trail');
+      if (mtbOnly.length >= 2) gwNodes = mtbOnly;
+    }
   }
 
   if (gwNodes.length < 2) return null;
@@ -1771,83 +1877,229 @@ export function buildGreenwayTraversalWaypoints(
 }
 
 /**
- * Builds waypoints for Mountain Bike loops staying inside the trail area (R6).
+ * Builds waypoints for Mountain Bike AND Hike loops that stay inside the trail network (R6).
+ *
+ * Every waypoint is a point ON real trail geometry: entry = the trail point closest to the start,
+ * then a ring of points inside the local trail cluster, each snapped to the nearest trail point.
+ * (The old version used each trail's point nearest the START pin, so all waypoints sat on trail
+ * ends beside roads and the router simply stayed on the streets.)
  */
+export function buildTrailLoopWaypoints(
+  start: LatLng,
+  targetDistanceKm: number,
+  corridors: CorridorNode[],
+  activity: ActivityType,
+  variantIndex: number = 0
+): [number, number][] | null {
+  const latRad = (start.lat * Math.PI) / 180;
+  const kmPerLat = 111.0;
+  const kmPerLng = 111.0 * Math.cos(latRad);
+  const startPt: [number, number] = [start.lat, start.lng];
+
+  const allowed = trailTypesForActivity(activity);
+  let trailNodes = corridors.filter((c) => allowed.includes(c.type));
+  // MTB: prefer real MTB trails, fall back to gravel/other trails (R6 gravel fallback)
+  if (activity === 'mountain_bike') {
+    const mtb = trailNodes.filter((c) => c.type === 'mtb_trail');
+    if (mtb.length >= 3) trailNodes = [...mtb, ...trailNodes.filter((c) => c.type !== 'mtb_trail')];
+  }
+  if (trailNodes.length < 2) return null;
+
+  // Flatten real trail geometry into one point cloud
+  const trailPts: [number, number][] = [];
+  for (const n of trailNodes) {
+    if (n.geometry && n.geometry.length > 0) trailPts.push(...n.geometry);
+    else trailPts.push([n.lat, n.lng]);
+  }
+  if (trailPts.length < 4) return null;
+
+  // Entry = trail point closest to the start pin (vary for repeat clicks)
+  const byDist = trailPts
+    .map((pt) => ({ pt, d: calculateDistanceMeters(startPt, pt) }))
+    .sort((a, b) => a.d - b.d);
+  const entryPick = Math.min(byDist.length - 1, (variantIndex % 3) * 4);
+  const entry = byDist[entryPick].pt;
+  const entryDistKm = byDist[entryPick].d / 1000;
+
+  // Road access (out and back to the trail) is ~1.25x straight-line distance
+  const accessKm = entryDistKm * 2 * 1.25;
+  const trailBudgetKm = targetDistanceKm - accessKm;
+  if (trailBudgetKm < Math.max(0.6, targetDistanceKm * 0.3)) return null;
+
+  const loopRadiusKm = Math.min(4, Math.max(0.25, trailBudgetKm / (2 * Math.PI * 1.25)));
+
+  // Head toward where the trail network is densest around the entry point
+  const nearbyPts = trailPts.filter(
+    (pt) => calculateDistanceMeters(entry, pt) <= (loopRadiusKm * 2.2 + 0.3) * 1000
+  );
+  const cloud = nearbyPts.length >= 3 ? nearbyPts : trailPts;
+  const cLat = cloud.reduce((a, p) => a + p[0], 0) / cloud.length;
+  const cLng = cloud.reduce((a, p) => a + p[1], 0) / cloud.length;
+  let dirAngle = Math.atan2(cLat - entry[0], (cLng - entry[1]) * Math.cos(latRad));
+  if (!Number.isFinite(dirAngle) || (cLat === entry[0] && cLng === entry[1])) {
+    dirAngle = Math.atan2(entry[0] - start.lat, (entry[1] - start.lng) * Math.cos(latRad));
+  }
+  dirAngle += (variantIndex % 2 === 1 ? 0.6 : 0) * (variantIndex % 4 === 3 ? -1 : 1);
+
+  // Loop circle passes through the entry point
+  const centerLat = entry[0] + (loopRadiusKm / kmPerLat) * Math.sin(dirAngle);
+  const centerLng = entry[1] + (loopRadiusKm / kmPerLng) * Math.cos(dirAngle);
+  const entryAngle = Math.atan2(entry[0] - centerLat, (entry[1] - centerLng) * Math.cos(latRad));
+  const loopDir = variantIndex % 2 === 0 ? 1 : -1;
+
+  const numRing = loopRadiusKm > 1.2 ? 5 : 4;
+  const maxSnapM = Math.max(250, loopRadiusKm * 1000 * 0.6);
+  const ring: [number, number][] = [];
+  for (let i = 1; i <= numRing; i++) {
+    const angle = entryAngle + (loopDir * i * 2 * Math.PI) / (numRing + 1);
+    const tLat = centerLat + (loopRadiusKm / kmPerLat) * Math.sin(angle);
+    const tLng = centerLng + (loopRadiusKm / kmPerLng) * Math.cos(angle);
+    let best: [number, number] | null = null;
+    let bestD = Infinity;
+    for (const pt of trailPts) {
+      const d = calculateDistanceMeters([tLat, tLng], pt);
+      if (d < bestD) {
+        bestD = d;
+        best = pt;
+      }
+    }
+    if (!best || bestD > maxSnapM) continue;
+    const dup =
+      calculateDistanceMeters(best, entry) < 120 ||
+      ring.some((p) => calculateDistanceMeters(p, best!) < 120);
+    if (!dup) ring.push(best);
+  }
+
+  if (ring.length < 2) return null;
+
+  if (entryDistKm <= 0.08) {
+    return [startPt, ...ring, startPt];
+  }
+  return [startPt, entry, ...ring, entry, startPt];
+}
+
+/** @deprecated kept for backwards compatibility; use buildTrailLoopWaypoints. */
 export function buildMountainBikeLoopWaypoints(
   start: LatLng,
   targetDistanceKm: number,
   corridors: CorridorNode[],
   variantIndex: number = 0
 ): [number, number][] | null {
-  const latRad = (start.lat * Math.PI) / 180;
-  const kmPerLat = 111.0;
-  const kmPerLng = 111.0 * Math.cos(latRad);
-
-  const trailNodes = corridors.filter(
-    (c) => c.type === 'mtb_trail' || c.type === 'gravel_path' || c.type === 'trail'
-  );
-
-  if (trailNodes.length < 3) return null;
-
-  let entryNode = trailNodes[0];
-  let minEntryDist = calculateDistanceMeters([start.lat, start.lng], [entryNode.lat, entryNode.lng]);
-  for (const n of trailNodes) {
-    const d = calculateDistanceMeters([start.lat, start.lng], [n.lat, n.lng]);
-    if (d < minEntryDist) {
-      minEntryDist = d;
-      entryNode = n;
-    }
-  }
-
-  const entryDistKm = minEntryDist / 1000;
-  const trailBudgetKm = Math.max(0.6, targetDistanceKm - 2 * entryDistKm);
-
-  const nearbyTrails = trailNodes.slice(0, 30);
-  const centroidLat = nearbyTrails.reduce((acc, c) => acc + c.lat, 0) / nearbyTrails.length;
-  const centroidLng = nearbyTrails.reduce((acc, c) => acc + c.lng, 0) / nearbyTrails.length;
-
-  const loopRadiusKm = Math.min(2.5, Math.max(0.3, trailBudgetKm / (2 * Math.PI * 1.3)));
-  const baseAngle =
-    Math.atan2(entryNode.lat - centroidLat, (entryNode.lng - centroidLng) * Math.cos(latRad)) +
-    variantIndex * 1.45;
-  const loopDir = variantIndex % 2 === 0 ? 1 : -1;
-
-  const trailWaypoints: [number, number][] = [];
-  for (let i = 1; i <= 3; i++) {
-    const angle = baseAngle + loopDir * (i * (2 * Math.PI)) / 4;
-    const theoreticalLat = centroidLat + (loopRadiusKm / kmPerLat) * Math.sin(angle);
-    const theoreticalLng = centroidLng + (loopRadiusKm / kmPerLng) * Math.cos(angle);
-
-    let closestTrailNode: CorridorNode | null = null;
-    let minD = Infinity;
-    for (const n of trailNodes) {
-      const d = calculateDistanceMeters([theoreticalLat, theoreticalLng], [n.lat, n.lng]);
-      if (d < minD) {
-        minD = d;
-        closestTrailNode = n;
-      }
-    }
-
-    if (closestTrailNode) {
-      const isDup = trailWaypoints.some(
-        (pt) => calculateDistanceMeters(pt, [closestTrailNode!.lat, closestTrailNode!.lng]) <= 50
-      );
-      if (!isDup) trailWaypoints.push([closestTrailNode.lat, closestTrailNode.lng]);
-    }
-  }
-
-  if (trailWaypoints.length < 2) return null;
-  if (entryDistKm <= 0.08) {
-    return [[start.lat, start.lng], ...trailWaypoints, [start.lat, start.lng]];
-  }
-  return [
-    [start.lat, start.lng],
-    [entryNode.lat, entryNode.lng],
-    ...trailWaypoints,
-    [entryNode.lat, entryNode.lng],
-    [start.lat, start.lng],
-  ];
+  return buildTrailLoopWaypoints(start, targetDistanceKm, corridors, 'mountain_bike', variantIndex);
 }
+
+/** A routed candidate considered by the Loop and Out & Back generators. */
+export interface RouteCandidate {
+  coords: [number, number][];
+  safeCrossings: SafeCrossing[];
+  routeNodeIds: number[];
+  diffKm: number;
+  audit?: RouteTagAuditResult;
+  /** No fast-road travel and (road bike) no known unpaved surface. */
+  safe: boolean;
+  /** Road bike: unpaved surface detected by OSM tags or step heuristics. */
+  knownUnpaved: boolean;
+  /** Hike/MTB: share of the route on real trails (0–1). */
+  trailShare: number;
+}
+
+function isRoadCyclingActivity(activity: ActivityType): boolean {
+  return activity === 'road_bike' || activity === 'bike';
+}
+
+function isTrailActivityType(activity: ActivityType): boolean {
+  return activity === 'hike' || activity === 'mountain_bike';
+}
+
+export function candidateTrailShare(
+  activity: ActivityType,
+  audit?: RouteTagAuditResult
+): number {
+  if (!audit || audit.auditFailed || audit.auditedWayCount === 0) return 0;
+  if (activity === 'mountain_bike') return audit.trailShare ?? 0;
+  if (activity === 'hike') return audit.pathShare ?? 0;
+  return 0;
+}
+
+export function buildRouteCandidate(
+  coords: [number, number][],
+  res: RealRoadPathResult,
+  activity: ActivityType,
+  targetDistanceKm: number,
+  extraNodeIds: number[] = []
+): RouteCandidate {
+  const dist = calculateTotalDistanceKm(coords);
+  const knownUnpaved = isRoadCyclingActivity(activity) && res.hasUnpavedTrail;
+  return {
+    coords,
+    safeCrossings: res.safeCrossings,
+    routeNodeIds: [...(res.routeNodeIds ?? []), ...extraNodeIds],
+    diffKm: Math.abs(dist - targetDistanceKm),
+    audit: res.audit,
+    safe: !res.hasHighSpeedRoad && !knownUnpaved,
+    knownUnpaved,
+    trailShare: candidateTrailShare(activity, res.audit),
+  };
+}
+
+/** Lower is better. Hike/MTB trade a little distance accuracy for much more trail. */
+export function scoreRouteCandidate(
+  c: RouteCandidate,
+  activity: ActivityType,
+  targetDistanceKm: number,
+  toleranceMargin: number
+): number {
+  const diffRatio = c.diffKm / Math.max(0.1, targetDistanceKm);
+  let score = diffRatio + (diffRatio > toleranceMargin ? 0.5 : 0);
+  if (isTrailActivityType(activity)) score += (1 - c.trailShare) * 0.6;
+  if (isRoadCyclingActivity(activity) && c.audit?.auditFailed) score += 0.05; // prefer verified-paved
+  return score;
+}
+
+/**
+ * Picks the winning candidate. Road bike NEVER returns a route with known unpaved surface (R5):
+ * it returns null instead so the caller can show a clear message.
+ */
+export function pickBestRouteCandidate(
+  candidates: RouteCandidate[],
+  activity: ActivityType,
+  targetDistanceKm: number,
+  toleranceMargin: number
+): RouteCandidate | null {
+  let pool = candidates;
+  if (isRoadCyclingActivity(activity)) {
+    pool = pool.filter((c) => !c.knownUnpaved);
+  }
+  if (pool.length === 0) return null;
+  const safe = pool.filter((c) => c.safe);
+  const use = safe.length > 0 ? safe : pool;
+  let best = use[0];
+  let bestScore = scoreRouteCandidate(best, activity, targetDistanceKm, toleranceMargin);
+  for (const c of use.slice(1)) {
+    const s = scoreRouteCandidate(c, activity, targetDistanceKm, toleranceMargin);
+    if (s < bestScore) {
+      best = c;
+      bestScore = s;
+    }
+  }
+  return best;
+}
+
+/** True when a candidate is good enough to stop spending routing calls. */
+export function isCandidateGoodEnough(
+  c: RouteCandidate | null,
+  activity: ActivityType,
+  targetDistanceKm: number,
+  toleranceMargin: number
+): boolean {
+  if (!c || !c.safe) return false;
+  if (c.diffKm / Math.max(0.1, targetDistanceKm) > toleranceMargin) return false;
+  if (isTrailActivityType(activity) && c.trailShare < 0.5) return false;
+  return true;
+}
+
+export const ROAD_BIKE_UNPAVED_MESSAGE =
+  'No fully paved route could be found from this start point. Road Bike never uses dirt or gravel, so try moving the pin, changing the distance, or the other route type.';
 
 function collectTechnicalWarnings(
   coords: [number, number][],
@@ -1908,9 +2160,14 @@ export async function generateRoadLoopRoute(
   const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
+  const isTrailActivity = isTrailActivityType(activity);
+  // Hike/MTB search wider: the user may need a road connector to reach the trail network (R6)
+  const corridorRadiusKm = isTrailActivity
+    ? Math.max(radiusKm * 1.4, Math.min(8, targetDistanceKm * 0.4))
+    : radiusKm * 1.4;
   const { corridors, safeCrossingNodes } = await discoverCorridorAndCrossingContext(
     start,
-    radiusKm * 1.4,
+    corridorRadiusKm,
     activity,
     airportZones
   );
@@ -1918,17 +2175,11 @@ export async function generateRoadLoopRoute(
   // Run and hike always prefer routed-foot first; road_bike/mtb use routed-bike first (C-2)
   const preferRoadLayout = isBikeActivity(activity);
 
-  interface Candidate {
-    coords: [number, number][];
-    safeCrossings: SafeCrossing[];
-    routeNodeIds: number[];
-    diffKm: number;
-    audit?: RouteTagAuditResult;
-    safe: boolean;
-  }
-
-  let bestSafe: Candidate | null = null;
-  let bestFallback: Candidate | null = null;
+  const candidates: RouteCandidate[] = [];
+  const currentBest = () =>
+    pickBestRouteCandidate(candidates, activity, targetDistanceKm, toleranceMargin);
+  // Hike/MTB now audit real OSM tags too, so candidates can be ranked by trail share
+  const skipAudit = !(isRoadCyclingActivity(activity) || isTrailActivity);
 
   const isRoadCycling = activity === 'road_bike' || activity === 'bike';
   const avoidUnpavedPoints: [number, number][] = [];
@@ -1946,48 +2197,37 @@ export async function generateRoadLoopRoute(
     if (res.stepUnpavedPoints && res.stepUnpavedPoints.length > 0) {
       avoidUnpavedPoints.push(...res.stepUnpavedPoints);
     }
-    const dist = calculateTotalDistanceKm(cleaned);
-    const diffKm = Math.abs(dist - targetDistanceKm);
-    const isSafe =
-      !res.hasHighSpeedRoad && !(isRoadCycling && res.hasUnpavedTrail);
-
-    const cand: Candidate = {
-      coords: cleaned,
-      safeCrossings: res.safeCrossings,
-      routeNodeIds: res.routeNodeIds ?? [],
-      diffKm,
-      audit: res.audit,
-      safe: isSafe,
-    };
-
-    if (isSafe) {
-      if (!bestSafe || diffKm < bestSafe.diffKm) bestSafe = cand;
-    } else {
-      if (!bestFallback || diffKm < bestFallback.diffKm) bestFallback = cand;
-    }
+    candidates.push(buildRouteCandidate(cleaned, res, activity, targetDistanceKm));
   };
 
-  // 1. Preferred corridor traversal (skip single-greenway shortcut on odd variantIndex so repeats vary)
-  if (activity === 'mountain_bike' && variantIndex % 2 === 0) {
-    const mtbWaypoints = buildMountainBikeLoopWaypoints(
-      start,
-      targetDistanceKm,
-      corridors,
-      variantIndex
-    );
-    if (mtbWaypoints && mtbWaypoints.length >= 4 && budget.used < budget.maxCalls) {
-      budget.onStatus?.('Routing trail loop…');
-      const res = await fetchRealRoadPath(mtbWaypoints, activity, {
+  // 1. Preferred corridor traversal. Hike/MTB ALWAYS try a loop inside the trail network first
+  //    (variants change the entry/direction instead of skipping the trail loop).
+  if (isTrailActivity) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (budget.used >= budget.maxCalls) break;
+      const trailWaypoints = buildTrailLoopWaypoints(
+        start,
+        targetDistanceKm * (attempt === 0 ? 1 : 0.85),
+        corridors,
+        activity,
+        variantIndex + attempt
+      );
+      if (!trailWaypoints || trailWaypoints.length < 4) break;
+      budget.onStatus?.(attempt === 0 ? 'Routing trail loop…' : 'Refining trail loop…');
+      const res = await fetchRealRoadPath(trailWaypoints, activity, {
         allowUTurns: true,
         safeCrossingNodes,
         preferRoadLayout: false,
         airportZones,
         budget,
-        skipOverpassAudit: true,
+        skipOverpassAudit: skipAudit,
       });
       if (res && res.coordinates.length > 5) {
         const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
         recordCandidate(res, cleaned);
+        const dist = calculateTotalDistanceKm(cleaned);
+        // Too long? try a smaller trail loop once; otherwise stop
+        if (dist <= targetDistanceKm * (1 + toleranceMargin)) break;
       }
     }
   } else if ((activity === 'run' || activity === 'road_bike') && variantIndex % 2 === 0) {
@@ -2018,7 +2258,7 @@ export async function generateRoadLoopRoute(
 
   // 2. Calibration & quadrant-sweep passes (up to 4 for road_bike so it escapes dirt paths)
   const maxLoopPasses = isRoadCycling ? 4 : 2;
-  if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
+  if (!isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) {
     for (let pass = 1; pass <= maxLoopPasses; pass++) {
       if (budget.used >= budget.maxCalls) break;
       budget.onStatus?.(`Routing loop pass ${pass} of ${maxLoopPasses}…`);
@@ -2052,7 +2292,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout,
         airportZones,
         budget,
-        skipOverpassAudit: !isRoadCycling,
+        skipOverpassAudit: skipAudit,
       });
 
       if (!res || res.coordinates.length <= 5) {
@@ -2063,7 +2303,7 @@ export async function generateRoadLoopRoute(
       const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
       recordCandidate(res, cleaned);
 
-      if (bestSafe && bestSafe.diffKm / targetDistanceKm <= toleranceMargin) {
+      if (isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) {
         break;
       }
 
@@ -2074,7 +2314,7 @@ export async function generateRoadLoopRoute(
   }
 
   // 3. Relaxed regular-mapping fallback if no strictly safe route succeeded (still NEVER straight lines)
-  if (!bestSafe && !bestFallback && budget.used < budget.maxCalls) {
+  if (!currentBest() && budget.used < budget.maxCalls) {
     budget.onStatus?.('Trying regular street fallback…');
     const fbRadius = Math.max(0.35, targetDistanceKm / (2 * Math.PI * 1.3));
     const fbWaypoints = createLoopWaypoints(
@@ -2094,7 +2334,7 @@ export async function generateRoadLoopRoute(
       preferRoadLayout,
       airportZones,
       budget,
-      skipOverpassAudit: !isRoadCycling,
+      skipOverpassAudit: skipAudit,
     });
     if (fbRes && fbRes.coordinates.length > 4) {
       const cleaned = eliminateSpursAndInAndOuts(fbRes.coordinates, true);
@@ -2102,10 +2342,12 @@ export async function generateRoadLoopRoute(
     }
   }
 
-  const winner = bestSafe ?? bestFallback;
+  const winner = currentBest();
   if (!winner || winner.coords.length < 2) {
     throw new Error(
-      'Unable to build a real-road loop at this location. Try moving the start pin onto a nearby street or adjusting the distance.'
+      isRoadCycling && candidates.length > 0
+        ? ROAD_BIKE_UNPAVED_MESSAGE
+        : 'Unable to build a real-road loop at this location. Try moving the start pin onto a nearby street or adjusting the distance.'
     );
   }
 
@@ -2127,6 +2369,48 @@ export async function generateRoadLoopRoute(
     terrainFocus: winner.audit?.terrainFocus,
     surfaceType: winner.audit?.surfaceType,
   };
+}
+
+/**
+ * Road bike: picks up to two paved corridor points (bike lanes / quiet streets / paved greenways)
+ * along a bearing, at ~45% and ~95% of the outbound leg, avoiding known unpaved spots.
+ */
+export function pickPavedViaPoints(
+  start: LatLng,
+  bearing: number,
+  halfTargetKm: number,
+  corridors: CorridorNode[],
+  avoidPoints: [number, number][],
+  kmPerLat: number,
+  kmPerLng: number
+): [number, number][] {
+  const paved = corridors.filter(
+    (c) => c.type === 'bike_lane' || c.type === 'quiet_street' || c.type === 'greenway'
+  );
+  const via: [number, number][] = [];
+  for (const frac of [0.45, 0.95]) {
+    const tLat = start.lat + ((halfTargetKm * frac) / kmPerLat) * Math.sin(bearing);
+    const tLng = start.lng + ((halfTargetKm * frac) / kmPerLng) * Math.cos(bearing);
+    let best: [number, number] | null = null;
+    let bestD = Infinity;
+    for (const c of paved) {
+      const w = c.type === 'bike_lane' ? 0.6 : c.type === 'quiet_street' ? 0.8 : 1.0;
+      const pts = c.geometry && c.geometry.length > 0 ? c.geometry : [[c.lat, c.lng] as [number, number]];
+      for (const pt of pts) {
+        // Any point on the paved street works, as long as it is clear of the dirt section
+        if (avoidPoints.some((p) => calculateDistanceMeters(pt, p) < 300)) continue;
+        const d = calculateDistanceMeters([tLat, tLng], pt) * w;
+        if (d < bestD) {
+          bestD = d;
+          best = pt;
+        }
+      }
+    }
+    if (best && bestD < halfTargetKm * 1000 * 0.5) {
+      if (!via.some((p) => calculateDistanceMeters(p, best!) < 150)) via.push(best);
+    }
+  }
+  return via;
 }
 
 /**
@@ -2160,9 +2444,10 @@ export async function generateRoadOutAndBackRoute(
   const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
+  const isTrailActivity = isTrailActivityType(activity);
   const { corridors, safeCrossingNodes } = await discoverCorridorAndCrossingContext(
     start,
-    halfTargetKm * 1.4,
+    isTrailActivity ? Math.max(halfTargetKm * 1.4, Math.min(8, targetDistanceKm * 0.4)) : halfTargetKm * 1.4,
     activity,
     airportZones
   );
@@ -2191,6 +2476,9 @@ export async function generateRoadOutAndBackRoute(
     } else if (activity === 'hike') {
       preferredPool = corridors.filter((c) => c.type === 'trail');
     }
+    if (activity === 'mountain_bike' && preferredPool.length === 0) {
+      preferredPool = corridors.filter((c) => c.type === 'trail');
+    }
 
     const hasDistinctPreferred = preferredPool.length > 0;
     const pool = (hasDistinctPreferred ? preferredPool : corridors).slice(0, 12);
@@ -2209,17 +2497,10 @@ export async function generateRoadOutAndBackRoute(
     baseBearing = (baseBearing + Math.PI / 2) % (2 * Math.PI);
   }
 
-  interface Candidate {
-    coords: [number, number][];
-    safeCrossings: SafeCrossing[];
-    routeNodeIds: number[];
-    diffKm: number;
-    audit?: RouteTagAuditResult;
-    safe: boolean;
-  }
-
-  let bestSafe: Candidate | null = null;
-  let bestFallback: Candidate | null = null;
+  const candidates: RouteCandidate[] = [];
+  const currentBest = () =>
+    pickBestRouteCandidate(candidates, activity, targetDistanceKm, toleranceMargin);
+  const skipAudit = !(isRoadCyclingActivity(activity) || isTrailActivity);
 
   const sliceOutboundAndMirror = (
     outboundRaw: [number, number][],
@@ -2262,29 +2543,15 @@ export async function generateRoadOutAndBackRoute(
     if (res.stepUnpavedPoints && res.stepUnpavedPoints.length > 0) {
       avoidUnpavedPoints.push(...res.stepUnpavedPoints);
     }
-    const dist = calculateTotalDistanceKm(combined);
-    const diffKm = Math.abs(dist - targetDistanceKm);
-    const isSafe =
-      !res.hasHighSpeedRoad && !(isRoadCycling && res.hasUnpavedTrail);
-
-    const cand: Candidate = {
-      coords: combined,
-      safeCrossings: res.safeCrossings,
-      routeNodeIds: [...(res.routeNodeIds ?? []), ...extraNodeIds],
-      diffKm,
-      audit: res.audit,
-      safe: isSafe,
-    };
-
-    if (isSafe) {
-      if (!bestSafe || diffKm < bestSafe.diffKm) bestSafe = cand;
-    } else {
-      if (!bestFallback || diffKm < bestFallback.diffKm) bestFallback = cand;
-    }
+    candidates.push(buildRouteCandidate(combined, res, activity, targetDistanceKm, extraNodeIds));
   };
 
-  // 1. Preferred greenway out-and-back for Run / Road Bike (skipped on odd variantIndex so repeats vary)
-  if ((activity === 'run' || activity === 'road_bike') && variantIndex % 2 === 0 && budget.used < budget.maxCalls) {
+  // 1. Preferred corridor out-and-back: greenways for Run / Road Bike (skipped on odd variantIndex so
+  //    repeats vary); real trails for Hike / MTB (always tried; variantIndex changes the entry).
+  if (
+    (((activity === 'run' || activity === 'road_bike') && variantIndex % 2 === 0) || isTrailActivity) &&
+    budget.used < budget.maxCalls
+  ) {
     const gwWaypoints = buildGreenwayTraversalWaypoints(
       start,
       targetDistanceKm,
@@ -2294,14 +2561,15 @@ export async function generateRoadOutAndBackRoute(
       variantIndex
     );
     if (gwWaypoints && gwWaypoints.length >= 2) {
-      budget.onStatus?.('Routing greenway out & back…');
+      budget.onStatus?.(isTrailActivity ? 'Routing trail out & back…' : 'Routing greenway out & back…');
       const outResult = await fetchRealRoadPath(gwWaypoints, activity, {
         allowUTurns: true,
         safeCrossingNodes,
-        preferRoadLayout,
+        preferRoadLayout: isTrailActivity ? false : preferRoadLayout,
         airportZones,
         budget,
-        skipOverpassAudit: !isRoadCycling,
+        skipOverpassAudit: skipAudit,
+        auditWithinKm: halfTargetKm,
       });
       if (outResult && outResult.coordinates.length > 2) {
         const leg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
@@ -2318,7 +2586,7 @@ export async function generateRoadOutAndBackRoute(
   const bearingOffsets = isRoadCycling
     ? [0, Math.PI / 2, -Math.PI / 2, Math.PI]
     : [0, Math.PI / 2, -Math.PI / 2];
-  if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
+  if (!isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) {
     for (let pass = 0; pass < bearingOffsets.length; pass++) {
       if (budget.used >= budget.maxCalls) break;
       budget.onStatus?.(`Routing out & back ${pass + 1} of ${bearingOffsets.length}…`);
@@ -2331,6 +2599,7 @@ export async function generateRoadOutAndBackRoute(
 
       if (corridors.length > 0) {
         let closestNode: CorridorNode | null = null;
+        let closestPt: [number, number] | null = null;
         let minWeightedD = Infinity;
         for (const n of corridors) {
           if (
@@ -2347,7 +2616,14 @@ export async function generateRoadOutAndBackRoute(
           ) {
             continue;
           }
-          const d = calculateDistanceMeters([probeLat, probeLng], [n.lat, n.lng]);
+          // Hike/MTB: aim at the point ON the trail near the probe (not the trail end near start)
+          const near = isTrailActivity
+            ? nearestCorridorPoint(n, [probeLat, probeLng])
+            : {
+                pt: [n.lat, n.lng] as [number, number],
+                distM: calculateDistanceMeters([probeLat, probeLng], [n.lat, n.lng]),
+              };
+          const d = near.distM;
           if (d >= probeStraightKm * 1000 * 0.65) continue;
           const weight =
             activity === 'mountain_bike'
@@ -2355,7 +2631,13 @@ export async function generateRoadOutAndBackRoute(
                 ? 0.15
                 : n.type === 'gravel_path'
                 ? 0.3
+                : n.type === 'trail'
+                ? 0.45
                 : 2.0
+              : activity === 'hike'
+              ? n.type === 'trail'
+                ? 0.2
+                : 2.5
               : isRoadCycling
               ? n.type === 'bike_lane'
                 ? 0.25
@@ -2370,17 +2652,18 @@ export async function generateRoadOutAndBackRoute(
           if (d * weight < minWeightedD) {
             minWeightedD = d * weight;
             closestNode = n;
+            closestPt = near.pt;
           }
         }
-        if (closestNode) {
-          probeLat = closestNode.lat;
-          probeLng = closestNode.lng;
+        if (closestNode && closestPt) {
+          probeLat = closestPt[0];
+          probeLng = closestPt[1];
         }
       }
 
       if (isPointNearAirportZone([probeLat, probeLng], airportZones)) continue;
 
-      const outResult = await fetchRealRoadPath(
+      let outResult = await fetchRealRoadPath(
         [
           [start.lat, start.lng],
           [probeLat, probeLng],
@@ -2392,9 +2675,49 @@ export async function generateRoadOutAndBackRoute(
           preferRoadLayout,
           airportZones,
           budget,
-          skipOverpassAudit: !isRoadCycling,
+          skipOverpassAudit: skipAudit,
+          auditWithinKm: halfTargetKm,
         }
       );
+
+      // Road bike: a 2-point request lets the router cut through dirt paths. If the outbound leg
+      // hit unpaved surface, re-route the SAME direction through paved streets / bike lanes (R5).
+      if (
+        isRoadCycling &&
+        outResult &&
+        outResult.hasUnpavedTrail &&
+        budget.used < budget.maxCalls
+      ) {
+        if (outResult.stepUnpavedPoints) avoidUnpavedPoints.push(...outResult.stepUnpavedPoints);
+        const pavedVia = pickPavedViaPoints(
+          start,
+          currentBearing,
+          halfTargetKm,
+          corridors,
+          avoidUnpavedPoints,
+          kmPerLat,
+          kmPerLng
+        );
+        if (pavedVia.length > 0) {
+          budget.onStatus?.('Re-routing on paved streets…');
+          const pavedRes = await fetchRealRoadPath(
+            [[start.lat, start.lng], ...pavedVia],
+            activity,
+            {
+              allowUTurns: false,
+              safeCrossingNodes,
+              preferRoadLayout,
+              airportZones,
+              budget,
+              skipOverpassAudit: skipAudit,
+              auditWithinKm: halfTargetKm,
+            }
+          );
+          if (pavedRes && pavedRes.coordinates.length > 2 && !pavedRes.hasUnpavedTrail) {
+            outResult = pavedRes;
+          }
+        }
+      }
 
       if (!outResult || outResult.coordinates.length <= 2) continue;
 
@@ -2451,7 +2774,7 @@ export async function generateRoadOutAndBackRoute(
               toleranceMargin
             ) {
               recordCandidate(adjCombined, outResult, returnRes.routeNodeIds ?? []);
-              if (bestSafe && bestSafe.diffKm / targetDistanceKm <= toleranceMargin) break;
+              if (isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) break;
               continue;
             }
           }
@@ -2465,16 +2788,18 @@ export async function generateRoadOutAndBackRoute(
       const combined = [...outboundLeg, ...inboundLeg.slice(1)];
       recordCandidate(combined, outResult, returnNodeIds);
 
-      if (bestSafe && bestSafe.diffKm / targetDistanceKm <= toleranceMargin) {
+      if (isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) {
         break;
       }
     }
   }
 
-  const winner = bestSafe ?? bestFallback;
+  const winner = currentBest();
   if (!winner || winner.coords.length < 2) {
     throw new Error(
-      'Unable to build a real-road Out & Back route here. Try another starting point or target distance.'
+      isRoadCycling && candidates.length > 0
+        ? ROAD_BIKE_UNPAVED_MESSAGE
+        : 'Unable to build a real-road Out & Back route here. Try another starting point or target distance.'
     );
   }
 
@@ -2562,6 +2887,8 @@ export async function generateFullRoute(params: {
   unit?: DistanceUnit;
   variantIndex?: number;
   onStatus?: (message: string) => void;
+  /** Internal: how many times a road-bike route was regenerated after the final tag check. */
+  retryCount?: number;
 }): Promise<GeneratedRoute> {
   const {
     startLocation,
@@ -2688,6 +3015,26 @@ export async function generateFullRoute(params: {
       : Promise.resolve(null),
   ]);
 
+  // Road bike never rides dirt (R5): if the final real-tag check still finds unpaved surface,
+  // try the next route variant once, and otherwise refuse rather than show a dirt route.
+  if (
+    (activity === 'road_bike' || activity === 'bike') &&
+    routeType !== 'gps_art' &&
+    finalAudit &&
+    !finalAudit.auditFailed &&
+    finalAudit.hasUnpavedTrail
+  ) {
+    if ((params.retryCount ?? 0) < 1) {
+      onStatus?.('Avoiding an unpaved section…');
+      return generateFullRoute({
+        ...params,
+        variantIndex: variantIndex + 1,
+        retryCount: (params.retryCount ?? 0) + 1,
+      });
+    }
+    throw new Error(ROAD_BIKE_UNPAVED_MESSAGE);
+  }
+
   if (finalAudit && finalAudit.auditedWayCount > 0) {
     safeCrossings = finalAudit.crossings;
     computedTerrainFocus = finalAudit.terrainFocus;
@@ -2747,6 +3094,7 @@ export async function generateFullRoute(params: {
     gpsArtText: routeType === 'gps_art' ? gpsArtText : undefined,
     coordinates: rawCoordinates,
     elevationProfile: eleData.profile,
+    elevationAvailable: eleData.elevationSource === 'open-meteo',
     stats: finalStats,
     safeCrossings,
     technicalWarnings,

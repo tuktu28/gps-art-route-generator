@@ -36,7 +36,10 @@ export function generateGpxString(route: GeneratedRoute): string {
     const ptTime = new Date(startTime + i * timeStepSeconds * 1000).toISOString();
 
     trkptsXml += `      <trkpt lat="${lat.toFixed(6)}" lon="${lng.toFixed(6)}">\n`;
-    trkptsXml += `        <ele>${elevation.toFixed(1)}</ele>\n`;
+    // Never write made-up 0 m elevations into the GPX when real elevation wasn't available
+    if (route.elevationAvailable !== false && elePoint) {
+      trkptsXml += `        <ele>${elevation.toFixed(1)}</ele>\n`;
+    }
     trkptsXml += `        <time>${ptTime}</time>\n`;
     trkptsXml += `      </trkpt>\n`;
   }
