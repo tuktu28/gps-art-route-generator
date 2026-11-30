@@ -118,4 +118,53 @@ describe('gpsArtEngine grid alignment, Fréchet scoring, and 4-city fixtures (C-
       }
     }
   });
+
+  it('generates distinct GPS Art placements when variantIndex increments on regenerate', async () => {
+    const start = { lat: 40.754, lng: -73.984 };
+    const segments = makeGridSegments(start.lat, start.lng, 0);
+    const makeMockRouter = (budget: ReturnType<typeof createRoutingBudget>) => async (waypoints: [number, number][]) => {
+      budget.used += 1;
+      let distM = 0;
+      for (let i = 0; i < waypoints.length - 1; i++) {
+        const dLat = (waypoints[i + 1][0] - waypoints[i][0]) * 111132;
+        const dLng = (waypoints[i + 1][1] - waypoints[i][1]) * 111320 * Math.cos((start.lat * Math.PI) / 180);
+        distM += Math.hypot(dLat, dLng);
+      }
+      return {
+        coordinates: waypoints,
+        distanceKm: distM / 1000,
+        safeCrossings: [],
+        hasProhibitedRamps: false,
+        hasHighSpeedRoad: false,
+        hasUnpavedTrail: false,
+        hasAirportProximity: false,
+      };
+    };
+
+    const budget0 = createRoutingBudget(20);
+    const res0 = await generateRoadGpsArtRoute({
+      start,
+      text: 'RUN',
+      targetDistanceKm: 5,
+      activity: 'run',
+      budget: budget0,
+      preloadedSegments: segments,
+      variantIndex: 0,
+      routeWaypointsFn: makeMockRouter(budget0),
+    });
+
+    const budget1 = createRoutingBudget(20);
+    const res1 = await generateRoadGpsArtRoute({
+      start,
+      text: 'RUN',
+      targetDistanceKm: 5,
+      activity: 'run',
+      budget: budget1,
+      preloadedSegments: segments,
+      variantIndex: 1,
+      routeWaypointsFn: makeMockRouter(budget1),
+    });
+
+    expect(res0.coordinates).not.toEqual(res1.coordinates);
+  });
 });

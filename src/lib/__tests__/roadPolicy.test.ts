@@ -169,5 +169,11 @@ describe('roadPolicy speed and surface rules (C-1, C-5)', () => {
     const audit = evaluateRouteWayTags([1, 2, 3], waysById, waysByNodeId, nodeCoordsById, 'road_bike', []);
     expect(audit.hasUnpavedTrail).toBe(true);
     expect(audit.unpavedPoints?.length).toBeGreaterThan(0);
+
+    expect(isWayAllowedForActivity({ highway: 'service', name: 'Canal Maintenance Access' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'service', service: 'emergency_access' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'service', surface: 'asphalt', name: 'Canal Access' }, 'road_bike')).toBe(true);
+    expect(isWayAllowedForActivity({ highway: 'steps' }, 'road_bike')).toBe(false);
+    expect(isWayAllowedForActivity({ highway: 'cycleway', name: 'Old Canal Towpath' }, 'road_bike')).toBe(false);
   });
 });

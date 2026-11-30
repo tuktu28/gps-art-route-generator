@@ -12,8 +12,12 @@ import {
   eliminateSpursAndInAndOuts,
   enforceDistanceTolerance,
   fetchRealRoadPath,
+  generateFullRoute,
+  getActivityBearingOffsetRad,
+  getFossgisEndpoints,
   isLikelyUnpavedRoadBikeStep,
   minimizeMicroTurns,
+  resetGenerationVariantsForTests,
 } from '../routingEngine';
 
 describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () => {
@@ -227,5 +231,149 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(
       isLikelyUnpavedRoadBikeStep({ mode: 'pushing bike', name: 'Trail', distance: 80, duration: 40 }, 'mountain_bike')
     ).toBe(false);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Canal Towpath', distance: 150, duration: 45, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(true);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Pine Trail', distance: 120, duration: 60, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(true);
+  });
+
+  it('uses distinct FOSSGIS profiles and bearings across run, road_bike, mountain_bike, and hike', () => {
+    expect(getFossgisEndpoints('0,0;1,1', 'run', false, true)[0]).toContain('routed-foot');
+    expect(getFossgisEndpoints('0,0;1,1', 'hike', false, true)[0]).toContain('routed-foot');
+    expect(getFossgisEndpoints('0,0;1,1', 'road_bike', false, false)[0]).toContain('routed-bike');
+    expect(getFossgisEndpoints('0,0;1,1', 'mountain_bike', false, false)[0]).toContain('routed-bike');
+
+    const offsets = [
+      getActivityBearingOffsetRad('run'),
+      getActivityBearingOffsetRad('road_bike'),
+      getActivityBearingOffsetRad('mountain_bike'),
+      getActivityBearingOffsetRad('hike'),
+    ];
+    expect(new Set(offsets).size).toBe(4);
+  });
+
+  it('produces different routes per activity and different routes on regenerate even when Overpass fails', async () => {
+    resetThrottleForTests();
+    resetGenerationVariantsForTests();
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('overpass') || url.includes('maps.mail.ru')) {
+        return new Response('Not Acceptable', { status: 406 });
+      }
+      if (url.includes('open-meteo')) {
+        return new Response(JSON.stringify({ elevation: [1600, 1605, 1602, 1600, 1600] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('routing.openstreetmap.de')) {
+        const match = url.match(/driving\/([^?]+)/);
+        const coords = (match?.[1] || '')
+          .split(';')
+          .map((pair) => pair.split(',').map(Number) as [number, number]);
+        // Build a synthetic closed loop following the requested waypoints so geometry reflects waypoint bearing & profile
+        const profileBias = url.includes('routed-foot') ? 0.0004 : 0;
+        const pts = coords.map(([lng, lat], idx) =>
+          idx === 0 || idx === coords.length - 1 ? [lng, lat] : [lng + profileBias, lat + profileBias]
+        );
+        return new Response(
+          JSON.stringify({
+            code: 'Ok',
+            routes: [
+              {
+                geometry: { type: 'LineString', coordinates: pts },
+                legs: [{ annotation: { nodes: [] }, steps: [{ name: 'Oak St', distance: 1500, duration: 350, maneuver: { type: 'turn' } }] }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('err', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const common = {
+      startLocation: { lat: 40.015, lng: -105.27 },
+      startingAddress: 'Boulder, CO',
+      routeType: 'loop' as const,
+      targetDistanceKm: 8,
+    };
+
+    const runRoute1 = await generateFullRoute({ ...common, activity: 'run' });
+    const runRoute2 = await generateFullRoute({ ...common, activity: 'run' });
+    const roadBikeRoute = await generateFullRoute({ ...common, activity: 'road_bike' });
+    const mtbRoute = await generateFullRoute({ ...common, activity: 'mountain_bike' });
+    const hikeRoute = await generateFullRoute({ ...common, activity: 'hike' });
+
+    expect(runRoute1.coordinates).not.toEqual(runRoute2.coordinates);
+    expect(runRoute1.coordinates).not.toEqual(roadBikeRoute.coordinates);
+    expect(roadBikeRoute.coordinates).not.toEqual(mtbRoute.coordinates);
+    expect(runRoute1.coordinates).not.toEqual(hikeRoute.coordinates);
+  }, 20000);
+
+  it('prefers paved route alternatives for road_bike when route 0 includes dirt/slow trail steps', async () => {
+    resetThrottleForTests();
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          code: 'Ok',
+          routes: [
+            {
+              geometry: {
+                coordinates: [
+                  [-105.0, 40.0],
+                  [-105.002, 40.005],
+                  [-104.995, 40.01],
+                ],
+              },
+              legs: [
+                {
+                  annotation: { nodes: [1, 2, 3] },
+                  steps: [
+                    { name: 'Dirt Canal Track', distance: 400, duration: 180, mode: 'cycling', maneuver: { type: 'turn', location: [-105.002, 40.005] } },
+                  ],
+                },
+              ],
+            },
+            {
+              geometry: {
+                coordinates: [
+                  [-105.0, 40.0],
+                  [-104.996, 40.005],
+                  [-104.995, 40.01],
+                ],
+              },
+              legs: [
+                {
+                  annotation: { nodes: [10, 20, 30] },
+                  steps: [
+                    { name: 'Paved Baseline Ave', distance: 900, duration: 200, mode: 'cycling', maneuver: { type: 'turn', location: [-104.996, 40.005] } },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await fetchRealRoadPath(
+      [
+        [40.0, -105.0],
+        [40.01, -104.995],
+      ],
+      'road_bike',
+      { skipOverpassAudit: true }
+    );
+
+    expect(res).not.toBeNull();
+    expect(res?.hasUnpavedTrail).toBe(false);
+    expect(res?.routeNodeIds).toEqual([10, 20, 30]);
   });
 });
