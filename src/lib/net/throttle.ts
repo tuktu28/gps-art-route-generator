@@ -6,11 +6,26 @@
 const nextSlot = new Map<string, number>();
 
 export const OVERPASS_MIRRORS = [
-  'https://overpass-api.de/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
   'https://lz4.overpass-api.de/api/interpreter',
 ];
+
+export function formatOverpassBbox(
+  center: { lat: number; lng: number },
+  radiusMeters: number
+): string {
+  const latRad = (center.lat * Math.PI) / 180;
+  const dLat = radiusMeters / 111132;
+  const cosLat = Math.max(0.15, Math.cos(latRad));
+  const dLng = radiusMeters / (111320 * cosLat);
+  const south = Math.max(-89.9, center.lat - dLat).toFixed(5);
+  const north = Math.min(89.9, center.lat + dLat).toFixed(5);
+  const west = Math.max(-179.9, center.lng - dLng).toFixed(5);
+  const east = Math.min(179.9, center.lng + dLng).toFixed(5);
+  return `${south},${west},${north},${east}`;
+}
 
 let lastWorkingOverpassMirror: string | null = null;
 
