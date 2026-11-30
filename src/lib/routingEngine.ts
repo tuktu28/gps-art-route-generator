@@ -284,12 +284,14 @@ function buildCorridorQueryClauses(activity: ActivityType): string {
     `;
   }
   if (activity === 'road_bike' || activity === 'bike') {
+    const unpavedPattern =
+      'unpaved|dirt|dirt/sand|gravel|fine_gravel|crushed_limestone|limestone|compacted|ground|earth|soil|clay|sand|mud|grass|turf|cobblestone|wood|woodchip|woodchips|bark|pebblestone|rock';
     return `
-      way["name"~"greenbelt|greenway|cycleway|bike path",i]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-      way["highway"="cycleway"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-      way["cycleway"~"lane|track|opposite_lane|opposite_track"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-      way["bicycle"="designated"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
-      way["highway"~"residential|living_street"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["bicycle"!~"no"]["aeroway"!~"."];
+      way["name"~"greenbelt|greenway|cycleway|bike path",i]["highway"!~"track|path|bridleway|footway|construction|proposed"]["surface"!~"${unpavedPattern}"]["tracktype"!~"."]["smoothness"!~"bad|very_bad|horrible|very_horrible|impassable"]["aeroway"!~"."];
+      way["highway"="cycleway"]["surface"!~"${unpavedPattern}"]["tracktype"!~"."]["smoothness"!~"bad|very_bad|horrible|very_horrible|impassable"]["aeroway"!~"."];
+      way["cycleway"~"lane|track|opposite_lane|opposite_track"]["highway"!~"track|path|bridleway|footway"]["surface"!~"${unpavedPattern}"]["tracktype"!~"."]["aeroway"!~"."];
+      way["bicycle"="designated"]["highway"!~"track|path|bridleway|footway"]["surface"!~"${unpavedPattern}"]["tracktype"!~"."]["aeroway"!~"."];
+      way["highway"~"residential|living_street|tertiary"]["surface"!~"${unpavedPattern}"]["tracktype"!~"."]["smoothness"!~"bad|very_bad|horrible|very_horrible|impassable"]["bicycle"!~"no"]["aeroway"!~"."];
     `;
   }
   return `
@@ -661,8 +663,8 @@ async function auditRouteNodesViaOverpass(
     };
   }
 
-  // Cap query at 360 evenly spaced nodes so Overpass responds rapidly in 1 call
-  const stride = Math.max(1, Math.ceil(uniqueIds.length / 360));
+  // Cap query at 900 evenly spaced nodes so even short dirt cut-throughs are audited
+  const stride = Math.max(1, Math.ceil(uniqueIds.length / 900));
   const queryIds: number[] = [];
   for (let i = 0; i < uniqueIds.length; i += stride) {
     queryIds.push(uniqueIds[i]);
@@ -748,6 +750,40 @@ export function isProhibitedFreewayOrRamp(step: any): boolean {
   ) {
     return true;
   }
+  return false;
+}
+
+export function isLikelyUnpavedRoadBikeStep(step: any, activity: ActivityType): boolean {
+  if (!step || (activity !== 'road_bike' && activity !== 'bike')) return false;
+  if (step.mode === 'pushing bike') return true;
+
+  const name = String(step.name || '').trim();
+  if (
+    name &&
+    /\b(dirt|unpaved|gravel|singletrack|fire\s*road|bridle|horse\s*trail|nature\s*trail|hiking\s*trail|jeep\s*road|atv|ohv)\b/i.test(
+      name
+    )
+  ) {
+    return true;
+  }
+
+  const mType = String(step.maneuver?.type || '');
+  const isTurnOrRoundabout =
+    mType === 'roundabout' || mType === 'rotary' || mType === 'exit roundabout' || mType === 'arrive';
+  if (
+    activity === 'road_bike' &&
+    !name &&
+    !step.ref &&
+    !isTurnOrRoundabout &&
+    typeof step.distance === 'number' &&
+    typeof step.duration === 'number' &&
+    step.distance >= 55 &&
+    step.duration > 0 &&
+    step.distance / step.duration < 3.0
+  ) {
+    return true;
+  }
+
   return false;
 }
 
@@ -1081,6 +1117,7 @@ export async function fetchRealRoadPath(
 
       let hasProhibitedRamps = false;
       let hasAirportProximity = false;
+      let hasStepUnpaved = false;
       const routeNodeIds: number[] = [];
 
       for (const leg of route.legs || []) {
@@ -1095,6 +1132,9 @@ export async function fetchRealRoadPath(
           }
           if (isAirportInfrastructure(undefined, step.name, step.ref)) {
             hasAirportProximity = true;
+          }
+          if (isLikelyUnpavedRoadBikeStep(step, activity)) {
+            hasStepUnpaved = true;
           }
         }
       }
@@ -1115,7 +1155,7 @@ export async function fetchRealRoadPath(
           hasProhibitedRamps,
           hasAirportProximity,
           hasHighSpeedRoad: false,
-          hasUnpavedTrail: false,
+          hasUnpavedTrail: hasStepUnpaved,
           routeNodeIds,
         };
       }
@@ -1130,7 +1170,7 @@ export async function fetchRealRoadPath(
         hasProhibitedRamps: hasProhibitedRamps || audit.hasProhibitedRamps,
         hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
-        hasUnpavedTrail: audit.hasUnpavedTrail,
+        hasUnpavedTrail: hasStepUnpaved || audit.hasUnpavedTrail,
         routeNodeIds,
         audit,
       };
@@ -1746,15 +1786,21 @@ export async function generateRoadLoopRoute(
   let bestSafe: Candidate | null = null;
   let bestFallback: Candidate | null = null;
 
+  const isRoadCycling = activity === 'road_bike' || activity === 'bike';
+  const avoidUnpavedPoints: [number, number][] = [];
+
   const recordCandidate = (
     res: RealRoadPathResult,
     cleaned: [number, number][]
   ) => {
     if (res.hasProhibitedRamps || res.hasAirportProximity) return;
+    if (res.audit?.unpavedPoints && res.audit.unpavedPoints.length > 0) {
+      avoidUnpavedPoints.push(...res.audit.unpavedPoints);
+    }
     const dist = calculateTotalDistanceKm(cleaned);
     const diffKm = Math.abs(dist - targetDistanceKm);
     const isSafe =
-      !res.hasHighSpeedRoad && !(activity === 'road_bike' && res.hasUnpavedTrail);
+      !res.hasHighSpeedRoad && !(isRoadCycling && res.hasUnpavedTrail);
 
     const cand: Candidate = {
       coords: cleaned,
@@ -1806,7 +1852,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout: true,
         airportZones,
         budget,
-        skipOverpassAudit: true,
+        skipOverpassAudit: !isRoadCycling,
       });
       if (res && res.coordinates.length > 5) {
         const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
@@ -1815,17 +1861,28 @@ export async function generateRoadLoopRoute(
     }
   }
 
-  // 2. Fast calibration passes (max 2) until within ±8% (±10% MTB)
+  // 2. Fast calibration passes (up to 3 for road_bike if avoiding unpaved ways, 2 otherwise)
+  const maxLoopPasses = isRoadCycling ? 3 : 2;
   if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
-    for (let pass = 1; pass <= 2; pass++) {
+    for (let pass = 1; pass <= maxLoopPasses; pass++) {
       if (budget.used >= budget.maxCalls) break;
-      budget.onStatus?.(`Routing loop pass ${pass} of 2…`);
+      budget.onStatus?.(`Routing loop pass ${pass} of ${maxLoopPasses}…`);
+
+      const passCorridors =
+        isRoadCycling && avoidUnpavedPoints.length > 0
+          ? corridors.filter(
+              (c) =>
+                !avoidUnpavedPoints.some(
+                  (up) => calculateDistanceMeters([c.lat, c.lng], up) < 350
+                )
+            )
+          : corridors;
 
       const waypoints = createLoopWaypoints(
         start,
         radiusKm,
         4,
-        corridors,
+        passCorridors,
         airportZones,
         activity,
         pass
@@ -1837,7 +1894,7 @@ export async function generateRoadLoopRoute(
         preferRoadLayout,
         airportZones,
         budget,
-        skipOverpassAudit: true,
+        skipOverpassAudit: !isRoadCycling,
       });
 
       if (!res || res.coordinates.length <= 5) {
@@ -1877,7 +1934,7 @@ export async function generateRoadLoopRoute(
       preferRoadLayout,
       airportZones,
       budget,
-      skipOverpassAudit: true,
+      skipOverpassAudit: !isRoadCycling,
     });
     if (fbRes && fbRes.coordinates.length > 4) {
       const cleaned = eliminateSpursAndInAndOuts(fbRes.coordinates, true);
@@ -2026,16 +2083,22 @@ export async function generateRoadOutAndBackRoute(
     return leg;
   };
 
+  const isRoadCycling = activity === 'road_bike' || activity === 'bike';
+  const avoidUnpavedPoints: [number, number][] = [];
+
   const recordCandidate = (
     combined: [number, number][],
     res: RealRoadPathResult,
     extraNodeIds: number[] = []
   ) => {
     if (res.hasProhibitedRamps || res.hasAirportProximity) return;
+    if (res.audit?.unpavedPoints && res.audit.unpavedPoints.length > 0) {
+      avoidUnpavedPoints.push(...res.audit.unpavedPoints);
+    }
     const dist = calculateTotalDistanceKm(combined);
     const diffKm = Math.abs(dist - targetDistanceKm);
     const isSafe =
-      !res.hasHighSpeedRoad && !(activity === 'road_bike' && res.hasUnpavedTrail);
+      !res.hasHighSpeedRoad && !(isRoadCycling && res.hasUnpavedTrail);
 
     const cand: Candidate = {
       coords: combined,
@@ -2070,7 +2133,7 @@ export async function generateRoadOutAndBackRoute(
         preferRoadLayout: true,
         airportZones,
         budget,
-        skipOverpassAudit: true,
+        skipOverpassAudit: !isRoadCycling,
       });
       if (outResult && outResult.coordinates.length > 2) {
         const leg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
@@ -2083,8 +2146,8 @@ export async function generateRoadOutAndBackRoute(
     }
   }
 
-  // 2. Multi-bearing out-and-back passes (3 well-spaced directions; skips short dead-ends per C-8)
-  const bearingOffsets = [0, 1.1, -1.1];
+  // 2. Multi-bearing out-and-back passes (3 well-spaced directions, plus opposite direction for road_bike if avoiding dirt)
+  const bearingOffsets = isRoadCycling ? [0, 1.1, -1.1, Math.PI] : [0, 1.1, -1.1];
   if (!bestSafe || bestSafe.diffKm / targetDistanceKm > toleranceMargin) {
     for (let pass = 0; pass < bearingOffsets.length; pass++) {
       if (budget.used >= budget.maxCalls) break;
@@ -2101,8 +2164,16 @@ export async function generateRoadOutAndBackRoute(
         let minWeightedD = Infinity;
         for (const n of corridors) {
           if (
-            (activity === 'road_bike' || activity === 'bike') &&
+            isRoadCycling &&
             (n.type === 'trail' || n.type === 'mtb_trail' || n.type === 'gravel_path')
+          ) {
+            continue;
+          }
+          if (
+            isRoadCycling &&
+            avoidUnpavedPoints.some(
+              (up) => calculateDistanceMeters([n.lat, n.lng], up) < 350
+            )
           ) {
             continue;
           }
@@ -2115,7 +2186,7 @@ export async function generateRoadOutAndBackRoute(
                 : n.type === 'gravel_path'
                 ? 0.3
                 : 2.0
-              : activity === 'road_bike' || activity === 'bike'
+              : isRoadCycling
               ? n.type === 'bike_lane'
                 ? 0.25
                 : n.type === 'greenway'
@@ -2151,7 +2222,7 @@ export async function generateRoadOutAndBackRoute(
           preferRoadLayout,
           airportZones,
           budget,
-          skipOverpassAudit: true,
+          skipOverpassAudit: !isRoadCycling,
         }
       );
 
@@ -2368,7 +2439,7 @@ export async function generateFullRoute(params: {
           safeCrossingNodes,
           airportZones,
           budget,
-          skipOverpassAudit: true,
+          skipOverpassAudit: activity !== 'road_bike' && activity !== 'bike',
         }),
     });
 

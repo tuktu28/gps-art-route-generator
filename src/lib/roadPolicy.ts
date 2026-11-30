@@ -27,6 +27,7 @@ export interface RouteTagAuditResult {
   hasProhibitedRamps: boolean;
   hasHighSpeedRoad: boolean;
   hasUnpavedTrail: boolean;
+  unpavedPoints?: [number, number][];
   crossings: SafeCrossing[];
   terrainFocus: string;
   surfaceType: string;
@@ -85,14 +86,25 @@ export function classifyOsmWayTags(tags: Record<string, string> = {}): WayPolicy
   const explicitPaved = /^(paved|asphalt|concrete|concrete:plates|concrete:lanes|paving_stones|sett|chipseal)$/.test(
     surface
   );
-  const explicitUnpaved = /^(unpaved|dirt|gravel|fine_gravel|compacted|ground|earth|sand|mud|grass|wood|pebblestone|cobblestone|rock)$/.test(
+  const explicitUnpaved = /^(unpaved|dirt|dirt\/sand|gravel|fine_gravel|crushed_limestone|limestone|compacted|ground|earth|soil|clay|sand|mud|grass|turf|wood|woodchip|woodchips|bark|ash|cinders|pebblestone|cobblestone|rock)$/.test(
     surface
   );
+  const smoothness = (tags.smoothness || '').toLowerCase();
+  const isBadSmoothness = /^(bad|very_bad|horrible|very_horrible|impassable)$/.test(smoothness);
+  const isOffroadTag =
+    Boolean(tags['mtb:scale'] || tags['mtb:scale:uphill']) ||
+    tags['4wd_only'] === 'yes' ||
+    tags.informal === 'yes';
+
   const isUnpaved =
     explicitUnpaved ||
+    isBadSmoothness ||
+    isOffroadTag ||
     (/^(track|bridleway)$/.test(hwy) && !explicitPaved) ||
     (hwy === 'path' && !explicitPaved) ||
-    /^grade[2-5]$/.test(tracktype);
+    (hwy === 'footway' && !explicitPaved) ||
+    /^grade[2-5]$/.test(tracktype) ||
+    (tracktype === 'grade1' && !explicitPaved);
 
   const isSidewalk =
     footway === 'sidewalk' ||
@@ -178,6 +190,7 @@ export function evaluateRouteWayTags(
   let hasProhibitedRamps = false;
   let hasHighSpeedRoad = false;
   let hasUnpavedTrail = false;
+  const unpavedPoints: [number, number][] = [];
   const crossings: SafeCrossing[] = [];
 
   const terrainMeters = new Map<string, number>();
@@ -250,6 +263,12 @@ export function evaluateRouteWayTags(
 
     if ((activity === 'road_bike' || activity === 'bike') && cls?.isUnpaved) {
       hasUnpavedTrail = true;
+      if (
+        seg.midCoord &&
+        !unpavedPoints.some((p) => distMeters(p, seg.midCoord!) < 120)
+      ) {
+        unpavedPoints.push(seg.midCoord);
+      }
     }
 
     if (cls) {
@@ -373,6 +392,7 @@ export function evaluateRouteWayTags(
     hasProhibitedRamps,
     hasHighSpeedRoad,
     hasUnpavedTrail,
+    unpavedPoints: unpavedPoints.length > 0 ? unpavedPoints : undefined,
     crossings,
     terrainFocus: formatBreakdown(terrainMeters, 'OSM Road Network'),
     surfaceType: formatBreakdown(surfaceMeters, 'Paved Road Layout'),
