@@ -1,6 +1,6 @@
 import { ActivityType, LatLng, SafeCrossing } from '../types/route';
 import { CONTINUOUS_GLYPHS } from './glyphEngine';
-import { queryOverpassJson, RoutingBudget } from './net/throttle';
+import { formatOverpassBbox, queryOverpassJson, RoutingBudget } from './net/throttle';
 import {
   classifyOsmWayTags,
   isWayAllowedForActivity,
@@ -356,14 +356,15 @@ async function fetchUsableStreetSegments(
   activity: ActivityType,
   isInAirportBoundary?: (pt: [number, number]) => boolean
 ): Promise<RoadSegment[]> {
+  const bbox = formatOverpassBbox(center, radiusMeters);
   const queryBody = `
-    [out:json][timeout:9];
-    way["highway"]["highway"!~"motorway|motorway_link|trunk|trunk_link|construction|proposed"](around:${radiusMeters},${center.lat},${center.lng});
+    [out:json][timeout:12][bbox:${bbox}];
+    way["highway"]["highway"!~"motorway|motorway_link|trunk|trunk_link|construction|proposed"];
     out geom 600;
   `;
 
   const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 10000,
+    timeoutMs: 13500,
     passes: 1,
     requireElements: true,
   });

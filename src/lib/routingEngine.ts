@@ -12,6 +12,7 @@ import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
 import {
   createRoutingBudget,
+  formatOverpassBbox,
   queryOverpassJson,
   RoutingBudget,
   throttledFetch,
@@ -209,17 +210,18 @@ export async function discoverAirportZones(
   }
 
   const radiusMeters = Math.min(25000, Math.max(3000, Math.round(radiusKm * 1000 * 1.5)));
+  const bbox = formatOverpassBbox(center, radiusMeters);
   const queryBody = `
-    [out:json][timeout:10];
+    [out:json][timeout:14][bbox:${bbox}];
     (
-      way["aeroway"~"aerodrome|runway|taxiway|apron"](around:${radiusMeters},${center.lat},${center.lng});
-      node["aeroway"~"aerodrome|terminal"](around:${radiusMeters},${center.lat},${center.lng});
-      relation["aeroway"="aerodrome"](around:${radiusMeters},${center.lat},${center.lng});
+      way["aeroway"~"aerodrome|runway|taxiway|apron"];
+      node["aeroway"~"aerodrome|terminal"];
+      relation["aeroway"="aerodrome"];
     );
     out geom 40;
   `;
 
-  const data = await queryOverpassJson(queryBody, { timeoutMs: 11000, passes: 2 });
+  const data = await queryOverpassJson(queryBody, { timeoutMs: 16000, passes: 2 });
   if (!data) {
     throw new Error(
       'Unable to verify nearby airport boundaries from OpenStreetMap (all Overpass mirrors failed). Please try again in a moment.'
@@ -279,59 +281,60 @@ export async function discoverCorridorNodes(
   }
 
   const radiusMeters = Math.min(20000, Math.max(800, Math.round(radiusKm * 1000 * 1.3)));
+  const bbox = formatOverpassBbox(center, radiusMeters);
 
   let queryBody = '';
   if (activity === 'hike') {
     queryBody = `
-      [out:json][timeout:6];
+      [out:json][timeout:12][bbox:${bbox}];
       (
-        way["highway"~"path|track|footway|bridleway"]["highway"!~"living_street|service|construction"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        relation["route"="hiking"](around:${radiusMeters},${center.lat},${center.lng});
-        node["highway"="trailhead"](around:${radiusMeters},${center.lat},${center.lng});
-        way["leisure"="nature_reserve"](around:${radiusMeters},${center.lat},${center.lng});
+        way["highway"~"path|track|footway|bridleway"]["highway"!~"living_street|service|construction"]["aeroway"!~"."];
+        relation["route"="hiking"];
+        node["highway"="trailhead"];
+        way["leisure"="nature_reserve"];
       );
       out geom 160;
     `;
   } else if (activity === 'mountain_bike') {
     queryBody = `
-      [out:json][timeout:6];
+      [out:json][timeout:12][bbox:${bbox}];
       (
-        way["highway"~"track|path|bridleway"]["bicycle"!~"no"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        relation["route"="mtb"](around:${radiusMeters},${center.lat},${center.lng});
-        way["route"="mtb"](around:${radiusMeters},${center.lat},${center.lng});
-        way["mtb:scale"](around:${radiusMeters},${center.lat},${center.lng});
-        node["highway"="trailhead"](around:${radiusMeters},${center.lat},${center.lng});
-        way["highway"~"track|path|cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"](around:${radiusMeters},${center.lat},${center.lng});
+        way["highway"~"track|path|bridleway"]["bicycle"!~"no"]["aeroway"!~"."];
+        relation["route"="mtb"];
+        way["route"="mtb"];
+        way["mtb:scale"];
+        node["highway"="trailhead"];
+        way["highway"~"track|path|cycleway"]["surface"~"gravel|fine_gravel|compacted|dirt|unpaved|ground|earth"]["bicycle"!~"no"];
       );
       out geom 200;
     `;
   } else if (activity === 'road_bike' || activity === 'bike') {
     queryBody = `
-      [out:json][timeout:6];
+      [out:json][timeout:12][bbox:${bbox}];
       (
-        way["name"~"greenbelt|greenway|cycleway|bike path",i]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        way["highway"="cycleway"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        way["cycleway"~"lane|track|opposite_lane|opposite_track"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        way["bicycle"="designated"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        way["highway"~"residential|living_street"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["bicycle"!~"no"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
+        way["name"~"greenbelt|greenway|cycleway|bike path",i]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+        way["highway"="cycleway"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+        way["cycleway"~"lane|track|opposite_lane|opposite_track"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+        way["bicycle"="designated"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["aeroway"!~"."];
+        way["highway"~"residential|living_street"]["surface"!~"unpaved|dirt|gravel|ground|sand|compacted|fine_gravel|earth|mud|grass|cobblestone|wood|pebblestone"]["bicycle"!~"no"]["aeroway"!~"."];
       );
       out geom 220;
     `;
   } else {
     queryBody = `
-      [out:json][timeout:6];
+      [out:json][timeout:12][bbox:${bbox}];
       (
-        way["name"~"greenbelt|greenway|riverwalk|river path|esplanade",i]["footway"!~"sidewalk|crossing"](around:${radiusMeters},${center.lat},${center.lng});
-        way["highway"~"cycleway|path|pedestrian|footway"]["footway"!~"sidewalk|crossing|traffic_island|access_aisle"]["foot"!~"no"]["highway"!~"motorway|trunk|primary|secondary|service|construction"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
-        way["leisure"~"park|garden|nature_reserve"](around:${radiusMeters},${center.lat},${center.lng});
-        way["highway"~"living_street|residential|unclassified"]["aeroway"!~"."](around:${radiusMeters},${center.lat},${center.lng});
+        way["name"~"greenbelt|greenway|riverwalk|river path|esplanade",i]["footway"!~"sidewalk|crossing"];
+        way["highway"~"cycleway|path|pedestrian|footway"]["footway"!~"sidewalk|crossing|traffic_island|access_aisle"]["foot"!~"no"]["highway"!~"motorway|trunk|primary|secondary|service|construction"]["aeroway"!~"."];
+        way["leisure"~"park|garden|nature_reserve"];
+        way["highway"~"living_street|residential|unclassified"]["aeroway"!~"."];
       );
       out geom 220;
     `;
   }
 
   const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 10000,
+    timeoutMs: 13500,
     passes: 1,
     requireElements: true,
   });
@@ -494,20 +497,21 @@ export async function discoverSafeCrossings(
   }
 
   const radiusMeters = Math.min(15000, Math.max(500, Math.round(radiusKm * 1000 * 1.3)));
+  const bbox = formatOverpassBbox(center, radiusMeters);
   const queryBody = `
-    [out:json][timeout:5];
+    [out:json][timeout:11][bbox:${bbox}];
     (
-      node["highway"="traffic_signals"](around:${radiusMeters},${center.lat},${center.lng});
-      node["crossing"="traffic_signals"](around:${radiusMeters},${center.lat},${center.lng});
-      node["crossing:signals"="yes"](around:${radiusMeters},${center.lat},${center.lng});
-      node["highway"="stop"]["stop"="all"](around:${radiusMeters},${center.lat},${center.lng});
-      node["highway"="stop"]["direction"="all"](around:${radiusMeters},${center.lat},${center.lng});
-      node["highway"="stop"]["all_way"="yes"](around:${radiusMeters},${center.lat},${center.lng});
+      node["highway"="traffic_signals"];
+      node["crossing"="traffic_signals"];
+      node["crossing:signals"="yes"];
+      node["highway"="stop"]["stop"="all"];
+      node["highway"="stop"]["direction"="all"];
+      node["highway"="stop"]["all_way"="yes"];
     );
     out 120;
   `;
 
-  const data = await queryOverpassJson(queryBody, { timeoutMs: 9000, passes: 1 });
+  const data = await queryOverpassJson(queryBody, { timeoutMs: 12500, passes: 1 });
   if (data) {
     const nodes: SafeCrossingNode[] = [];
     for (const el of data.elements) {
@@ -575,14 +579,14 @@ async function auditRouteNodesViaOverpass(
 
   if (!cached) {
     const queryBody = `
-      [out:json][timeout:6];
+      [out:json][timeout:12];
       node(id:${queryIds.join(',')})->.rnodes;
       .rnodes out skel;
       way(bn.rnodes)["highway"];
       out body;
     `;
 
-    const data = await queryOverpassJson(queryBody, { timeoutMs: 10000, passes: 1 });
+    const data = await queryOverpassJson(queryBody, { timeoutMs: 13500, passes: 1 });
     if (data) {
       const waysById = new Map<number, OsmWayInfo>();
       const waysByNodeId = new Map<number, OsmWayInfo[]>();
