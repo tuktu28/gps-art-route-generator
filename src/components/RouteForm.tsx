@@ -2,11 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   ActivityType,
   DistanceUnit,
-  ElevationPreference,
   LatLng,
-  NominatimResult,
+  PhotonFeature,
   RouteType,
 } from '../types/route';
+import { throttledFetch } from '../lib/net/throttle';
 import {
   AlertTriangle,
   Bike,
@@ -36,10 +36,10 @@ interface RouteFormProps {
     routeType: RouteType;
     targetDistanceKm: number;
     gpsArtText?: string;
-    elevationPreference: ElevationPreference;
     unit: DistanceUnit;
   }) => Promise<void>;
   isLoading: boolean;
+  loadingStatus?: string;
   selectedLocation: LatLng;
   onLocationChange: (loc: LatLng, address: string) => void;
   unit: DistanceUnit;
@@ -83,9 +83,37 @@ const GPS_ART_WORDS = [
   'JOY',
 ];
 
+const photonSessionCache = new Map<string, PhotonFeature[]>();
+
+function formatPhotonAddress(feature: PhotonFeature): string {
+  const p = feature.properties || {};
+  const streetLine = [p.housenumber, p.street].filter(Boolean).join(' ').trim();
+  const parts = [
+    p.name,
+    streetLine,
+    p.district,
+    p.city || p.town || p.village || p.county,
+    p.state,
+    p.postcode,
+    p.country,
+  ]
+    .map((s) => (s || '').trim())
+    .filter(Boolean);
+
+  // Deduplicate adjacent identical segments (e.g. when name === streetLine or city)
+  const unique: string[] = [];
+  for (const part of parts) {
+    if (!unique.some((u) => u.toLowerCase() === part.toLowerCase())) {
+      unique.push(part);
+    }
+  }
+  return unique.join(', ') || 'Selected Location';
+}
+
 export const RouteForm: React.FC<RouteFormProps> = ({
   onGenerate,
   isLoading,
+  loadingStatus,
   selectedLocation,
   onLocationChange,
   unit,
@@ -93,15 +121,15 @@ export const RouteForm: React.FC<RouteFormProps> = ({
 }) => {
   // Form States
   const [addressQuery, setAddressQuery] = useState<string>('Central Park, NYC');
-  const [searchResults, setSearchResults] = useState<NominatimResult[]>([]);
+  const [searchResults, setSearchResults] = useState<PhotonFeature[]>([]);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [showDropdown, setShowDropdown] = useState<boolean>(false);
+  const [geoError, setGeoError] = useState<string | null>(null);
 
   const [activity, setActivity] = useState<ActivityType>('run');
   const [routeType, setRouteType] = useState<RouteType>('loop');
   const [gpsArtText, setGpsArtText] = useState<string>('RUNNING');
   const [distanceValue, setDistanceValue] = useState<number>(5.0);
-  const [elevationPreference] = useState<ElevationPreference>('flat');
 
   const searchDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
@@ -125,36 +153,51 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     }
   }, [selectedLocation]);
 
-  // Debounced Nominatim Address Geocoding
+  // Debounced Photon search-as-you-type geocoding with 1 req/s throttle + session cache (C-10)
   const handleAddressInputChange = (val: string) => {
     setAddressQuery(val);
+    setGeoError(null);
     if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
 
-    if (val.trim().length < 3) {
+    const trimmed = val.trim();
+    if (trimmed.length < 3) {
       setSearchResults([]);
       setShowDropdown(false);
+      return;
+    }
+
+    const cacheKey = trimmed.toLowerCase();
+    if (photonSessionCache.has(cacheKey)) {
+      const cached = photonSessionCache.get(cacheKey)!;
+      setSearchResults(cached);
+      setShowDropdown(true);
+      if (cached.length > 0) {
+        const [lng, lat] = cached[0].geometry.coordinates;
+        onLocationChange({ lat, lng }, formatPhotonAddress(cached[0]));
+      }
       return;
     }
 
     setIsSearching(true);
     searchDebounceRef.current = setTimeout(async () => {
       try {
-        const response = await fetch(
-          `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-            val
-          )}&limit=5&addressdetails=1`
+        const response = await throttledFetch(
+          `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=5`,
+          {},
+          1000,
+          1
         );
         if (response.ok) {
-          const data: NominatimResult[] = await response.json();
-          setSearchResults(data);
+          const data = await response.json();
+          const features: PhotonFeature[] = Array.isArray(data?.features) ? data.features : [];
+          photonSessionCache.set(cacheKey, features);
+          setSearchResults(features);
           setShowDropdown(true);
 
-          // Auto-center map if exact or high-confidence match is found
-          if (data && data.length > 0) {
-            const firstLat = parseFloat(data[0].lat);
-            const firstLng = parseFloat(data[0].lon);
-            if (!isNaN(firstLat) && !isNaN(firstLng)) {
-              onLocationChange({ lat: firstLat, lng: firstLng }, data[0].display_name);
+          if (features.length > 0) {
+            const [firstLng, firstLat] = features[0].geometry.coordinates;
+            if (Number.isFinite(firstLat) && Number.isFinite(firstLng)) {
+              onLocationChange({ lat: firstLat, lng: firstLng }, formatPhotonAddress(features[0]));
             }
           }
         }
@@ -169,15 +212,15 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const handleKeyDown = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && searchResults.length > 0) {
       e.preventDefault();
-      handleSelectNominatimResult(searchResults[0]);
+      handleSelectPhotonResult(searchResults[0]);
     }
   };
 
-  const handleSelectNominatimResult = (res: NominatimResult) => {
-    const lat = parseFloat(res.lat);
-    const lng = parseFloat(res.lon);
-    onLocationChange({ lat, lng }, res.display_name);
-    setAddressQuery(res.display_name);
+  const handleSelectPhotonResult = (feature: PhotonFeature) => {
+    const [lng, lat] = feature.geometry.coordinates;
+    const formatted = formatPhotonAddress(feature);
+    onLocationChange({ lat, lng }, formatted);
+    setAddressQuery(formatted);
     setShowDropdown(false);
   };
 
@@ -185,11 +228,13 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     onLocationChange({ lat: city.lat, lng: city.lng }, city.name);
     setAddressQuery(city.name);
     setShowDropdown(false);
+    setGeoError(null);
   };
 
   const handleGeolocate = () => {
+    setGeoError(null);
     if (!navigator.geolocation) {
-      alert('Geolocation is not supported by your browser');
+      setGeoError('Geolocation is not supported by your browser.');
       return;
     }
     navigator.geolocation.getCurrentPosition(
@@ -200,7 +245,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         setAddressQuery(`GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
       },
       (err) => {
-        alert(`Geolocation failed: ${err.message}`);
+        setGeoError(`Location unavailable: ${err.message}`);
       }
     );
   };
@@ -223,7 +268,6 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       routeType,
       targetDistanceKm: distanceInKm,
       gpsArtText: routeType === 'gps_art' ? gpsArtText : undefined,
-      elevationPreference,
       unit,
     });
   };
@@ -277,6 +321,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           )}
         </div>
 
+        {geoError && (
+          <div className="text-[11px] text-amber-700 dark:text-amber-400 px-1">
+            {geoError}
+          </div>
+        )}
+
         {/* Quick hotspots row */}
         <div className="flex items-center gap-1.5 overflow-x-auto py-1 scrollbar-none">
           <span className="text-[10px] text-stone-500 dark:text-stone-400 font-medium whitespace-nowrap">Hotspots:</span>
@@ -292,20 +342,26 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           ))}
         </div>
 
-        {/* Nominatim Search Dropdown */}
+        {/* Photon Search Dropdown with OSM attribution (C-10) */}
         {showDropdown && searchResults.length > 0 && (
-          <div className="absolute top-16 left-0 right-0 z-50 rounded-xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-xl p-1 backdrop-blur-lg flex flex-col gap-0.5 max-h-56 overflow-y-auto">
-            {searchResults.map((res) => (
-              <button
-                key={res.place_id}
-                type="button"
-                onClick={() => handleSelectNominatimResult(res)}
-                className="w-full text-left px-3 py-2 rounded-lg text-xs text-stone-700 dark:text-stone-200 hover:bg-[#F4EFE6] dark:hover:bg-[#25302A] hover:text-[#2D4F3E] dark:hover:text-[#7EB89B] transition-colors flex items-start gap-2 cursor-pointer"
-              >
-                <MapPin className="w-3.5 h-3.5 text-stone-400 shrink-0 mt-0.5" />
-                <span className="truncate">{res.display_name}</span>
-              </button>
-            ))}
+          <div className="absolute top-16 left-0 right-0 z-50 rounded-xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-xl p-1 backdrop-blur-lg flex flex-col gap-0.5 max-h-60 overflow-y-auto">
+            {searchResults.map((feature, idx) => {
+              const label = formatPhotonAddress(feature);
+              return (
+                <button
+                  key={`${feature.properties?.osm_id ?? idx}_${idx}`}
+                  type="button"
+                  onClick={() => handleSelectPhotonResult(feature)}
+                  className="w-full text-left px-3 py-2 rounded-lg text-xs text-stone-700 dark:text-stone-200 hover:bg-[#F4EFE6] dark:hover:bg-[#25302A] hover:text-[#2D4F3E] dark:hover:text-[#7EB89B] transition-colors flex items-start gap-2 cursor-pointer"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-stone-400 shrink-0 mt-0.5" />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+            <div className="px-3 py-1 border-t border-[#E5DFD3] dark:border-[#2E3C34] text-[10px] text-stone-400">
+              Search via Photon · &copy; OpenStreetMap contributors
+            </div>
           </div>
         )}
       </div>
@@ -592,12 +648,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         </div>
       </div>
 
-      {/* Safety-Conscious Routing Guarantee Notice */}
+      {/* Road Crossing Guidance Notice */}
       {(routeType === 'loop' || routeType === 'out_and_back') && (
         <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
           <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <span>
-            <strong>Safety-First Road Crossings:</strong> Arterial crossings are routed through signalized intersections and protected crosswalks within a 5% distance calibration mandate, with automated fallback to standard geometry if signals are unavailable.
+            <strong>Road &amp; Crossing Audit:</strong> Main road crossings prioritize verified traffic signals and all-way stops within a ±5% distance target, falling back to regular street routing with uncontrolled crossings marked when signals are unavailable.
           </span>
         </div>
       )}
@@ -612,7 +668,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         {isLoading ? (
           <>
             <Loader2 className="w-4 h-4 animate-spin text-white" />
-            <span>Calculating Real Road Snapping...</span>
+            <span>{loadingStatus || 'Calculating Real Road Route…'}</span>
           </>
         ) : (
           <>

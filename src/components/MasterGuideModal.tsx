@@ -41,12 +41,12 @@ export const MasterGuideModal: React.FC<MasterGuideModalProps> = ({ isOpen, onCl
     },
     {
       step: '03',
-      title: 'Choose Distance & Terrain',
+      title: 'Choose Target Distance',
       icon: Mountain,
       iconColor: 'text-[#D98A3C]',
       bgColor: 'bg-[#D98A3C]/10',
       description:
-        'Pick a target distance using the numeric stepper or instant preset chips (5K, 10K, Half Marathon, Marathon). Adjust elevation preference between flat, rolling, or hilly routes.',
+        'Pick a target distance using the numeric stepper or preset chips (5K, 10K, Half Marathon, 20 mi, Marathon). The chart below displays real terrain elevation data along your route.',
     },
     {
       step: '04',
@@ -55,7 +55,7 @@ export const MasterGuideModal: React.FC<MasterGuideModalProps> = ({ isOpen, onCl
       iconColor: 'text-[#8C6838] dark:text-[#DFBD84]',
       bgColor: 'bg-[#8C6838]/10 dark:bg-[#DFBD84]/20',
       description:
-        'Click "Generate Optimal Route". Preview the live route on the map, and hover across the bottom elevation graph to track elevation gains, highest peaks, and climb profiles in real-time.',
+        'Click "Generate Optimal Route". Preview the live route on the map, and hover across the bottom elevation graph to track real elevation gain, highest peaks, and climb profiles.',
     },
     {
       step: '05',
@@ -71,11 +71,11 @@ export const MasterGuideModal: React.FC<MasterGuideModalProps> = ({ isOpen, onCl
   const tips = [
     {
       title: 'GPS Art Mode',
-      desc: 'Type any word (e.g., "RUN", "HEART", "DOG") to automatically synthesize path geometries onto matching streets.',
+      desc: 'Type any word (e.g., "RUN", "EAST", "HEART") to align blocky paths onto the local street grid and score the match.',
     },
     {
-      title: 'Safety-First Crossings',
-      desc: 'Major road intersections prioritize traffic signals and marked crosswalks within a 5% calibration mandate, with automated fallback.',
+      title: 'Road & Crossing Audit',
+      desc: 'Main road crossings highlight verified traffic signals and all-way stops, marking uncontrolled road crossings in amber.',
     },
     {
       title: 'Elevation Sync',

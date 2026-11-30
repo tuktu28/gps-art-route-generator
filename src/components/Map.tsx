@@ -46,8 +46,7 @@ interface MapProps {
 
 export type TileLayerKey = 'outdoors' | 'topo' | 'osm' | 'light' | 'dark' | 'satellite';
 
-const CARTO_API_KEY = (import.meta.env.VITE_CARTO_API_KEY as string | undefined)?.trim() || '';
-const HAS_CARTO_KEY = Boolean(CARTO_API_KEY);
+const HAS_CARTO_PROXY = Boolean(__CARTO_PROXY_ENABLED__);
 
 interface TileLayerConfig {
   name: string;
@@ -62,13 +61,12 @@ interface TileLayerConfig {
 
 // Enterprise-grade, watermark-free tile configurations with high-reliability Esri Topo fallback
 const getTileLayers = (): Record<TileLayerKey, TileLayerConfig> => ({
-  outdoors: HAS_CARTO_KEY
+  outdoors: HAS_CARTO_PROXY
     ? {
         name: 'Natural Outdoors',
-        badge: 'CARTO Key',
-        url: `https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png?api_key=${CARTO_API_KEY}`,
+        badge: 'CARTO',
+        url: '/tiles/carto/voyager/{z}/{x}/{y}',
         attribution: '&copy; <a href="https://carto.com/">CARTO</a> &copy; <a href="https://openstreetmap.org">OSM</a>',
-        subdomains: ['a', 'b', 'c', 'd'],
         fallbackUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
         fallbackAttribution: '&copy; Esri, HERE, Garmin, USGS',
       }
@@ -96,13 +94,12 @@ const getTileLayers = (): Record<TileLayerKey, TileLayerConfig> => ({
     fallbackUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
     fallbackAttribution: '&copy; Esri, HERE, Garmin, USGS',
   },
-  light: HAS_CARTO_KEY
+  light: HAS_CARTO_PROXY
     ? {
         name: 'Clean Light',
-        badge: 'CARTO Key',
-        url: `https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png?api_key=${CARTO_API_KEY}`,
+        badge: 'CARTO',
+        url: '/tiles/carto/light_all/{z}/{x}/{y}',
         attribution: '&copy; <a href="https://carto.com/">CARTO</a> &copy; <a href="https://openstreetmap.org">OSM</a>',
-        subdomains: ['a', 'b', 'c', 'd'],
         maxNativeZoom: 19,
         fallbackUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
         fallbackAttribution: '&copy; Esri, DeLorme, NAVTEQ',
@@ -116,13 +113,12 @@ const getTileLayers = (): Record<TileLayerKey, TileLayerConfig> => ({
         fallbackUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
         fallbackAttribution: '&copy; Esri, HERE, Garmin, USGS',
       },
-  dark: HAS_CARTO_KEY
+  dark: HAS_CARTO_PROXY
     ? {
         name: 'Tactical Slate',
-        badge: 'CARTO Key',
-        url: `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?api_key=${CARTO_API_KEY}`,
+        badge: 'CARTO',
+        url: '/tiles/carto/dark_all/{z}/{x}/{y}',
         attribution: '&copy; <a href="https://carto.com/">CARTO</a> &copy; <a href="https://openstreetmap.org">OSM</a>',
-        subdomains: ['a', 'b', 'c', 'd'],
         maxNativeZoom: 19,
         fallbackUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
         fallbackAttribution: '&copy; Esri, DeLorme, NAVTEQ',
@@ -492,16 +488,25 @@ export const Map: React.FC<MapProps> = ({
         );
     }
 
-    // Render Controlled Safe Crossings (Traffic Lights / Stop Signs)
+    // Render Road Crossings (Protected Traffic Lights / All-Way Stops & Uncontrolled Amber Markers)
     if (route.safeCrossings && route.safeCrossings.length > 0) {
       route.safeCrossings.forEach((crossing) => {
         const isLight = crossing.type === 'traffic_signals';
         const isStop = crossing.type === 'stop';
-        const badgeBg = isLight ? '#10B981' : isStop ? '#EF4444' : '#3B82F6';
+        const isUncontrolled = crossing.type === 'uncontrolled';
+        const badgeBg = isLight
+          ? '#10B981'
+          : isStop
+          ? '#EF4444'
+          : isUncontrolled
+          ? '#F59E0B'
+          : '#3B82F6';
         const iconSvg = isLight
           ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect width="12" height="20" x="6" y="2" rx="3"/><circle cx="12" cy="7" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="17" r="1.5" fill="currentColor"/></svg>`
           : isStop
           ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`
+          : isUncontrolled
+          ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`
           : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>`;
 
         const crossingIcon = L.divIcon({
@@ -520,20 +525,32 @@ export const Map: React.FC<MapProps> = ({
         const safeTitle = isLight
           ? '🚦 Controlled Intersection'
           : isStop
-          ? '🛑 Stop-Sign Crossing'
-          : '🚶 Safe Pedestrian Crossing';
-        const rawCrossingName = crossing.roadName || crossing.name || 'Verified Safe Crossing';
+          ? '🛑 All-Way Stop Crossing'
+          : isUncontrolled
+          ? '⚠️ Uncontrolled Road Crossing'
+          : '🚶 Marked Pedestrian Crossing';
+        const rawCrossingName = crossing.roadName || crossing.name || 'Road Crossing';
         const safeCrossingName = escapeHtml(rawCrossingName);
+        const titleColor = isLight
+          ? 'text-emerald-600'
+          : isStop
+          ? 'text-rose-600'
+          : isUncontrolled
+          ? 'text-amber-600'
+          : 'text-blue-600';
+        const subtitle = isUncontrolled
+          ? 'No mapped traffic signal or all-way stop; use caution crossing.'
+          : 'Verified OSM signal or all-way stop crossing.';
 
         const crossingMarker = L.marker([crossing.lat, crossing.lng], { icon: crossingIcon })
           .addTo(map)
           .bindPopup(
             `<div class="p-1 font-sans">
-              <div class="flex items-center gap-1.5 font-bold text-xs ${isLight ? 'text-emerald-600' : isStop ? 'text-rose-600' : 'text-blue-600'}">
+              <div class="flex items-center gap-1.5 font-bold text-xs ${titleColor}">
                 <span>${safeTitle}</span>
               </div>
               <p class="text-[11px] font-medium text-stone-700 dark:text-stone-200 mt-1">${safeCrossingName}</p>
-              <p class="text-[10px] text-stone-500 mt-0.5">Route prioritized for pedestrian & cyclist safety</p>
+              <p class="text-[10px] text-stone-500 mt-0.5">${subtitle}</p>
             </div>`
           );
 
@@ -650,7 +667,7 @@ export const Map: React.FC<MapProps> = ({
             <div className="absolute right-0 mt-2 w-56 rounded-xl bg-white/98 dark:bg-[#19201D]/98 border border-[#E5DFD3] dark:border-[#2E3C34] p-2 shadow-xl backdrop-blur-md flex flex-col gap-1 text-xs">
               <div className="px-2 py-1 text-[10px] font-semibold tracking-wider uppercase text-stone-500 dark:text-stone-400 flex items-center justify-between border-b border-stone-200 dark:border-stone-800 pb-1.5 mb-1">
                 <span>Map Cartography</span>
-                {HAS_CARTO_KEY ? (
+                {HAS_CARTO_PROXY ? (
                   <span className="text-emerald-600 dark:text-emerald-400 font-medium">CARTO Active</span>
                 ) : (
                   <span className="text-stone-500 dark:text-stone-400 font-normal">Esri &amp; OSM</span>
@@ -683,9 +700,9 @@ export const Map: React.FC<MapProps> = ({
                 );
               })}
 
-              {!HAS_CARTO_KEY && (
+              {!HAS_CARTO_PROXY && (
                 <div className="mt-1 pt-1.5 border-t border-stone-200 dark:border-stone-800 px-2 text-[10px] text-stone-500 dark:text-stone-400 leading-tight">
-                  Watermark-free Esri Topo active. Optional CARTO key can be set via <code className="font-mono text-stone-700 dark:text-stone-300">VITE_CARTO_API_KEY</code>.
+                  Watermark-free Esri Topo active. Set <code className="font-mono text-stone-700 dark:text-stone-300">CARTO_API_KEY</code> on Vercel to enable CARTO proxy.
                 </div>
               )}
             </div>
