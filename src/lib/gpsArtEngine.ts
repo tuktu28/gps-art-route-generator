@@ -1,6 +1,6 @@
 import { ActivityType, LatLng, SafeCrossing } from '../types/route';
 import { CONTINUOUS_GLYPHS } from './glyphEngine';
-import { throttledFetch, RoutingBudget } from './net/throttle';
+import { queryOverpassJson, RoutingBudget } from './net/throttle';
 import {
   classifyOsmWayTags,
   isWayAllowedForActivity,
@@ -357,62 +357,37 @@ async function fetchUsableStreetSegments(
   isInAirportBoundary?: (pt: [number, number]) => boolean
 ): Promise<RoadSegment[]> {
   const queryBody = `
-    [out:json][timeout:6];
+    [out:json][timeout:9];
     way["highway"]["highway"!~"motorway|motorway_link|trunk|trunk_link|construction|proposed"](around:${radiusMeters},${center.lat},${center.lng});
     out geom 600;
   `;
 
-  const mirrors = [
-    'https://overpass-api.de/api/interpreter',
-    'https://lz4.overpass-api.de/api/interpreter',
-    'https://overpass.kumi.systems/api/interpreter',
-  ];
+  const data = await queryOverpassJson(queryBody, {
+    timeoutMs: 10000,
+    passes: 1,
+    requireElements: true,
+  });
+  if (!data) return [];
 
-  for (const endpoint of mirrors) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5500);
-    try {
-      const res = await throttledFetch(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(queryBody)}`,
-          signal: controller.signal,
-        },
-        1050,
-        1
-      );
-      clearTimeout(timeoutId);
-      if (!res.ok) continue;
+  const segments: RoadSegment[] = [];
+  for (const el of data.elements || []) {
+    if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+    const tags = el.tags || {};
+    if (!isWayAllowedForActivity(tags, activity)) continue;
+    const cls = classifyOsmWayTags(tags);
+    if (cls.isSidewalk && activity !== 'hike') continue;
 
-      const data = await res.json();
-      const segments: RoadSegment[] = [];
-      for (const el of data.elements || []) {
-        if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
-        const tags = el.tags || {};
-        if (!isWayAllowedForActivity(tags, activity)) continue;
-        const cls = classifyOsmWayTags(tags);
-        if (cls.isSidewalk && activity !== 'hike') continue;
-
-        for (let i = 0; i < el.geometry.length - 1; i++) {
-          const a: [number, number] = [el.geometry[i].lat, el.geometry[i].lon];
-          const b: [number, number] = [el.geometry[i + 1].lat, el.geometry[i + 1].lon];
-          if (isInAirportBoundary && (isInAirportBoundary(a) || isInAirportBoundary(b))) {
-            continue;
-          }
-          segments.push({ a, b });
-        }
+    for (let i = 0; i < el.geometry.length - 1; i++) {
+      const a: [number, number] = [el.geometry[i].lat, el.geometry[i].lon];
+      const b: [number, number] = [el.geometry[i + 1].lat, el.geometry[i + 1].lon];
+      if (isInAirportBoundary && (isInAirportBoundary(a) || isInAirportBoundary(b))) {
+        continue;
       }
-      if (segments.length > 0) {
-        return segments;
-      }
-    } catch {
-      clearTimeout(timeoutId);
+      segments.push({ a, b });
     }
   }
 
-  return [];
+  return segments;
 }
 
 /**

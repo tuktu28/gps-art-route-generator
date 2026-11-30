@@ -10,7 +10,12 @@ import {
 } from '../types/route';
 import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
-import { createRoutingBudget, RoutingBudget, throttledFetch } from './net/throttle';
+import {
+  createRoutingBudget,
+  queryOverpassJson,
+  RoutingBudget,
+  throttledFetch,
+} from './net/throttle';
 import {
   evaluateRouteWayTags,
   isWayAllowedForActivity,
@@ -20,12 +25,6 @@ import {
 } from './roadPolicy';
 
 const EARTH_RADIUS_M = 6371000;
-
-const OVERPASS_MIRRORS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://lz4.overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
-];
 
 /**
  * Calculates Haversine distance in meters between two [lat, lng] points
@@ -211,7 +210,7 @@ export async function discoverAirportZones(
 
   const radiusMeters = Math.min(25000, Math.max(3000, Math.round(radiusKm * 1000 * 1.5)));
   const queryBody = `
-    [out:json][timeout:6];
+    [out:json][timeout:10];
     (
       way["aeroway"~"aerodrome|runway|taxiway|apron"](around:${radiusMeters},${center.lat},${center.lng});
       node["aeroway"~"aerodrome|terminal"](around:${radiusMeters},${center.lat},${center.lng});
@@ -220,75 +219,45 @@ export async function discoverAirportZones(
     out geom 40;
   `;
 
-  let anyMirrorSucceeded = false;
-
-  for (const endpoint of OVERPASS_MIRRORS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
-    try {
-      const res = await throttledFetch(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(queryBody)}`,
-          signal: controller.signal,
-        },
-        1050,
-        1
-      );
-      clearTimeout(timeoutId);
-
-      if (!res.ok) continue;
-
-      const data = await res.json();
-      if (!Array.isArray(data?.elements)) continue;
-
-      anyMirrorSucceeded = true;
-      const zones: AirportZone[] = [];
-
-      for (const el of data.elements) {
-        const rings: [number, number][][] = [];
-        if (Array.isArray(el.geometry) && el.geometry.length > 0) {
-          rings.push(el.geometry.map((g: any) => [g.lat, g.lon] as [number, number]));
-        } else if (Array.isArray(el.members)) {
-          for (const m of el.members) {
-            if (Array.isArray(m.geometry) && m.geometry.length > 0) {
-              rings.push(m.geometry.map((g: any) => [g.lat, g.lon] as [number, number]));
-            }
-          }
-        } else if (typeof el.lat === 'number' && typeof el.lon === 'number') {
-          rings.push([[el.lat, el.lon]]);
-        }
-
-        if (rings.length === 0) continue;
-        const flat = rings.flat();
-        const centerLat = flat.reduce((s, p) => s + p[0], 0) / flat.length;
-        const centerLng = flat.reduce((s, p) => s + p[1], 0) / flat.length;
-
-        zones.push({
-          centerLat,
-          centerLng,
-          rings,
-          bufferM: rings.length === 1 && rings[0].length === 1 ? 1200 : 500,
-          name: el.tags?.name,
-        });
-      }
-
-      airportCache.set(cacheKey, zones);
-      return zones;
-    } catch {
-      clearTimeout(timeoutId);
-    }
-  }
-
-  if (!anyMirrorSucceeded) {
+  const data = await queryOverpassJson(queryBody, { timeoutMs: 11000, passes: 2 });
+  if (!data) {
     throw new Error(
       'Unable to verify nearby airport boundaries from OpenStreetMap (all Overpass mirrors failed). Please try again in a moment.'
     );
   }
 
-  return [];
+  const zones: AirportZone[] = [];
+
+  for (const el of data.elements) {
+    const rings: [number, number][][] = [];
+    if (Array.isArray(el.geometry) && el.geometry.length > 0) {
+      rings.push(el.geometry.map((g: any) => [g.lat, g.lon] as [number, number]));
+    } else if (Array.isArray(el.members)) {
+      for (const m of el.members) {
+        if (Array.isArray(m.geometry) && m.geometry.length > 0) {
+          rings.push(m.geometry.map((g: any) => [g.lat, g.lon] as [number, number]));
+        }
+      }
+    } else if (typeof el.lat === 'number' && typeof el.lon === 'number') {
+      rings.push([[el.lat, el.lon]]);
+    }
+
+    if (rings.length === 0) continue;
+    const flat = rings.flat();
+    const centerLat = flat.reduce((s, p) => s + p[0], 0) / flat.length;
+    const centerLng = flat.reduce((s, p) => s + p[1], 0) / flat.length;
+
+    zones.push({
+      centerLat,
+      centerLng,
+      rings,
+      bufferM: rings.length === 1 && rings[0].length === 1 ? 1200 : 500,
+      name: el.tags?.name,
+    });
+  }
+
+  airportCache.set(cacheKey, zones);
+  return zones;
 }
 
 /**
@@ -361,27 +330,14 @@ export async function discoverCorridorNodes(
     `;
   }
 
-  for (const endpoint of OVERPASS_MIRRORS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const data = await queryOverpassJson(queryBody, {
+    timeoutMs: 10000,
+    passes: 1,
+    requireElements: true,
+  });
 
+  if (data) {
     try {
-      const res = await throttledFetch(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(queryBody)}`,
-          signal: controller.signal,
-        },
-        1050,
-        1
-      );
-      clearTimeout(timeoutId);
-
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (!Array.isArray(data?.elements) || data.elements.length === 0) continue;
 
       const byWayId = new Map<number, CorridorNode>();
 
@@ -515,7 +471,7 @@ export async function discoverCorridorNodes(
         return sorted;
       }
     } catch {
-      clearTimeout(timeoutId);
+      // Fall through to empty list
     }
   }
 
@@ -551,59 +507,36 @@ export async function discoverSafeCrossings(
     out 120;
   `;
 
-  for (const endpoint of OVERPASS_MIRRORS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const data = await queryOverpassJson(queryBody, { timeoutMs: 9000, passes: 1 });
+  if (data) {
+    const nodes: SafeCrossingNode[] = [];
+    for (const el of data.elements) {
+      const lat = el.lat;
+      const lng = el.lon;
+      if (typeof lat !== 'number' || typeof lng !== 'number') continue;
 
-    try {
-      const res = await throttledFetch(
-        endpoint,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: `data=${encodeURIComponent(queryBody)}`,
-          signal: controller.signal,
-        },
-        1050,
-        1
-      );
-      clearTimeout(timeoutId);
+      const tags = el.tags || {};
+      const isSignal =
+        tags.highway === 'traffic_signals' ||
+        tags.crossing === 'traffic_signals' ||
+        tags['crossing:signals'] === 'yes';
+      const isAllWayStop =
+        tags.highway === 'stop' &&
+        (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes');
 
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (!Array.isArray(data?.elements)) continue;
+      if (!isSignal && !isAllWayStop) continue;
 
-      const nodes: SafeCrossingNode[] = [];
-      for (const el of data.elements) {
-        const lat = el.lat;
-        const lng = el.lon;
-        if (typeof lat !== 'number' || typeof lng !== 'number') continue;
-
-        const tags = el.tags || {};
-        const isSignal =
-          tags.highway === 'traffic_signals' ||
-          tags.crossing === 'traffic_signals' ||
-          tags['crossing:signals'] === 'yes';
-        const isAllWayStop =
-          tags.highway === 'stop' &&
-          (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes');
-
-        if (!isSignal && !isAllWayStop) continue;
-
-        nodes.push({
-          lat,
-          lng,
-          type: isSignal ? 'traffic_signals' : 'stop',
-          name: tags.name,
-          roadName: tags['addr:street'] || tags.name,
-        });
-      }
-
-      safeCrossingCache.set(cacheKey, nodes);
-      return nodes;
-    } catch {
-      clearTimeout(timeoutId);
+      nodes.push({
+        lat,
+        lng,
+        type: isSignal ? 'traffic_signals' : 'stop',
+        name: tags.name,
+        roadName: tags['addr:street'] || tags.name,
+      });
     }
+
+    safeCrossingCache.set(cacheKey, nodes);
+    return nodes;
   }
 
   return [];
@@ -649,55 +582,32 @@ async function auditRouteNodesViaOverpass(
       out body;
     `;
 
-    for (const endpoint of OVERPASS_MIRRORS) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 5000);
-      try {
-        const res = await throttledFetch(
-          endpoint,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: `data=${encodeURIComponent(queryBody)}`,
-            signal: controller.signal,
-          },
-          1050,
-          1
-        );
-        clearTimeout(timeoutId);
-        if (!res.ok) continue;
+    const data = await queryOverpassJson(queryBody, { timeoutMs: 10000, passes: 1 });
+    if (data) {
+      const waysById = new Map<number, OsmWayInfo>();
+      const waysByNodeId = new Map<number, OsmWayInfo[]>();
+      const nodeCoordsById = new Map<number, [number, number]>();
 
-        const data = await res.json();
-        if (!Array.isArray(data?.elements)) continue;
-
-        const waysById = new Map<number, OsmWayInfo>();
-        const waysByNodeId = new Map<number, OsmWayInfo[]>();
-        const nodeCoordsById = new Map<number, [number, number]>();
-
-        for (const el of data.elements) {
-          if (el.type === 'node' && typeof el.lat === 'number' && typeof el.lon === 'number') {
-            nodeCoordsById.set(el.id, [el.lat, el.lon]);
-          } else if (el.type === 'way' && el.tags) {
-            const wayInfo: OsmWayInfo = {
-              id: el.id,
-              tags: el.tags,
-              nodes: Array.isArray(el.nodes) ? el.nodes : [],
-            };
-            waysById.set(el.id, wayInfo);
-            for (const nid of wayInfo.nodes) {
-              const list = waysByNodeId.get(nid);
-              if (list) list.push(wayInfo);
-              else waysByNodeId.set(nid, [wayInfo]);
-            }
+      for (const el of data.elements) {
+        if (el.type === 'node' && typeof el.lat === 'number' && typeof el.lon === 'number') {
+          nodeCoordsById.set(el.id, [el.lat, el.lon]);
+        } else if (el.type === 'way' && el.tags) {
+          const wayInfo: OsmWayInfo = {
+            id: el.id,
+            tags: el.tags,
+            nodes: Array.isArray(el.nodes) ? el.nodes : [],
+          };
+          waysById.set(el.id, wayInfo);
+          for (const nid of wayInfo.nodes) {
+            const list = waysByNodeId.get(nid);
+            if (list) list.push(wayInfo);
+            else waysByNodeId.set(nid, [wayInfo]);
           }
         }
-
-        cached = { waysById, waysByNodeId, nodeCoordsById };
-        wayAuditCache.set(cacheKey, cached);
-        break;
-      } catch {
-        clearTimeout(timeoutId);
       }
+
+      cached = { waysById, waysByNodeId, nodeCoordsById };
+      wayAuditCache.set(cacheKey, cached);
     }
   }
 
