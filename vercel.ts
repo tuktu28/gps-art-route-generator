@@ -8,7 +8,7 @@ const cspDirectives = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://server.arcgisonline.com",
   "font-src 'self' data:",
-  "connect-src 'self' https://routing.openstreetmap.de https://overpass-api.de https://lz4.overpass-api.de https://overpass.kumi.systems https://api.open-meteo.com https://photon.komoot.io",
+  "connect-src 'self' https://routing.openstreetmap.de https://overpass-api.de https://lz4.overpass-api.de https://maps.mail.ru https://overpass.private.coffee https://overpass.kumi.systems https://api.open-meteo.com https://photon.komoot.io",
   "frame-ancestors 'self'",
   "base-uri 'self'",
   "form-action 'self'",
