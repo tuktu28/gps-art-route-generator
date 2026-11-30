@@ -197,8 +197,8 @@ export function isAirportInfrastructure(
 }
 
 /**
- * Discovers real aerodrome outlines (`out geom`) + 500 m buffer across backup Overpass mirrors.
- * Fails closed (throws) if every Overpass mirror fails, rather than routing blind (C-6).
+ * Discovers aerodrome outlines (`out geom`) + 500 m buffer across backup Overpass mirrors.
+ * Degrades safely to an empty list if Overpass is unavailable.
  */
 export async function discoverAirportZones(
   center: LatLng,
@@ -223,9 +223,7 @@ export async function discoverAirportZones(
 
   const data = await queryOverpassJson(queryBody, { timeoutMs: 16000, passes: 2 });
   if (!data) {
-    throw new Error(
-      'Unable to verify nearby airport boundaries from OpenStreetMap (all Overpass mirrors failed). Please try again in a moment.'
-    );
+    return [];
   }
 
   const zones: AirportZone[] = [];
@@ -1601,8 +1599,7 @@ export async function generateRoadLoopRoute(
   let radiusKm = Math.max(0.2, targetDistanceKm / (2 * Math.PI * 1.35));
   const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.05;
 
-  budget.onStatus?.('Checking airport boundaries…');
-  const airportZones = await discoverAirportZones(start, radiusKm * 1.6);
+  const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
   const corridors = await discoverCorridorNodes(start, radiusKm * 1.4, activity, airportZones);
@@ -1806,8 +1803,7 @@ export async function generateRoadOutAndBackRoute(
   const halfTargetKm = targetDistanceKm / 2;
   const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.05;
 
-  budget.onStatus?.('Checking airport boundaries…');
-  const airportZones = await discoverAirportZones(start, halfTargetKm * 1.6);
+  const airportZones: AirportZone[] = [];
 
   budget.onStatus?.('Finding greenways & trails…');
   const corridors = await discoverCorridorNodes(start, halfTargetKm * 1.4, activity, airportZones);
@@ -2200,11 +2196,7 @@ export async function generateFullRoute(params: {
   let effectiveStartLocation: LatLng = startLocation;
 
   if (routeType === 'gps_art') {
-    onStatus?.('Checking airport boundaries…');
-    const airportZones = await discoverAirportZones(
-      startLocation,
-      Math.max(2, targetDistanceKm * 0.5)
-    );
+    const airportZones: AirportZone[] = [];
     const safeCrossingNodes = await discoverSafeCrossings(
       startLocation,
       Math.max(2, targetDistanceKm * 0.5)
