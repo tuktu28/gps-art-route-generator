@@ -92,7 +92,7 @@ export async function queryOverpassJson(
             method: 'POST',
             headers: {
               'Content-Type': 'application/x-www-form-urlencoded',
-              Accept: 'application/json',
+              Accept: '*/*',
             },
             body: `data=${encodeURIComponent(queryBody)}`,
             signal: controller.signal,
