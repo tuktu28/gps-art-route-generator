@@ -5,8 +5,85 @@
 
 const nextSlot = new Map<string, number>();
 
+export const OVERPASS_MIRRORS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter',
+];
+
+let lastWorkingOverpassMirror: string | null = null;
+
 export function resetThrottleForTests(): void {
   nextSlot.clear();
+  lastWorkingOverpassMirror = null;
+}
+
+export function getOrderedOverpassMirrors(): string[] {
+  if (!lastWorkingOverpassMirror) return OVERPASS_MIRRORS;
+  return [
+    lastWorkingOverpassMirror,
+    ...OVERPASS_MIRRORS.filter((mirror) => mirror !== lastWorkingOverpassMirror),
+  ];
+}
+
+export async function queryOverpassJson(
+  queryBody: string,
+  options: { timeoutMs?: number; passes?: number; requireElements?: boolean } = {}
+): Promise<any | null> {
+  const timeoutMs = options.timeoutMs ?? 10500;
+  const passes = options.passes ?? 1;
+
+  for (let pass = 0; pass < passes; pass++) {
+    if (pass > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    }
+
+    for (const endpoint of getOrderedOverpassMirrors()) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await throttledFetch(
+          endpoint,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+            },
+            body: `data=${encodeURIComponent(queryBody)}`,
+            signal: controller.signal,
+          },
+          1050,
+          0
+        );
+        clearTimeout(timeoutId);
+
+        if (!res.ok) {
+          if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+          continue;
+        }
+
+        const data = await res.json();
+        if (!Array.isArray(data?.elements)) {
+          if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+          continue;
+        }
+
+        if (options.requireElements && data.elements.length === 0) {
+          continue;
+        }
+
+        lastWorkingOverpassMirror = endpoint;
+        return data;
+      } catch {
+        clearTimeout(timeoutId);
+        if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+      }
+    }
+  }
+
+  return null;
 }
 
 export interface RoutingBudget {
