@@ -197,6 +197,40 @@ export function isWayAllowedForActivity(
 }
 
 /**
+ * Roads a runner should only cross at a signal or all-way stop: trunk/primary/secondary/tertiary,
+ * or any street posted over 30 mph (48 km/h) or with 4+ lanes. Ordinary residential streets are
+ * not included (almost none of them have signals or stop signs at every corner).
+ */
+export function isBusyRoadForCrossing(tags: Record<string, string> = {}): boolean {
+  const hwy = (tags.highway || '').toLowerCase();
+  if (/^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link)$/.test(hwy)) {
+    return true;
+  }
+  if (!/^(residential|unclassified|road)$/.test(hwy)) return false;
+  if (isMaxSpeedOver30Mph(tags.maxspeed) === true) return true;
+  const lanes = parseInt(tags.lanes || '', 10);
+  return Number.isFinite(lanes) && lanes >= 4;
+}
+
+/** Signal / all-way-stop type from a node's own OSM tags, or null when it isn't protected. */
+export function protectedCrossingTypeFromTags(
+  tags: Record<string, string> | undefined
+): 'traffic_signals' | 'stop' | null {
+  if (!tags) return null;
+  if (
+    tags.highway === 'traffic_signals' ||
+    tags.crossing === 'traffic_signals' ||
+    tags['crossing:signals'] === 'yes'
+  ) {
+    return 'traffic_signals';
+  }
+  if (tags.highway === 'stop' && (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes')) {
+    return 'stop';
+  }
+  return null;
+}
+
+/**
  * Audits a routed path's actual OSM node-to-way mapping (from OSRM `annotations=nodes` + Overpass `way(bn)`).
  * Distinguishes perpendicular crossings of fast roads (allowed, flagged protected vs uncontrolled)
  * from traveling along fast roads, motorways, or unpaved trails.
@@ -207,7 +241,9 @@ export function evaluateRouteWayTags(
   waysByNodeId: Map<number, OsmWayInfo[]>,
   nodeCoordsById: Map<number, [number, number]>,
   activity: ActivityType,
-  safeCrossingNodes: SafeCrossingNode[]
+  safeCrossingNodes: SafeCrossingNode[],
+  /** Tags of route nodes (signals / stop signs sit on the intersection or crossing node). */
+  nodeTagsById?: Map<number, Record<string, string>>
 ): RouteTagAuditResult {
   if (routeNodeIds.length < 2 || waysByNodeId.size === 0) {
     return {
@@ -345,42 +381,9 @@ export function evaluateRouteWayTags(
 
       if (runDistM > 40 || runEnd - idx + 1 >= 3) {
         hasHighSpeedRoad = true;
-      } else if (seg.midCoord) {
-        // Brief perpendicular crossing of a fast/main road (allowed by C-5; verify C-1 crossing protection)
-        const crossingPt = seg.midCoord;
-        let matchedNode: SafeCrossingNode | null = null;
-        let bestDist = Infinity;
-        for (const sc of safeCrossingNodes) {
-          const d = distMeters(crossingPt, [sc.lat, sc.lng]);
-          if (d <= 55 && d < bestDist) {
-            bestDist = d;
-            matchedNode = sc;
-          }
-        }
-
-        const roadName = seg.sharedWay?.tags?.name || seg.sharedWay?.tags?.ref || 'Main Road';
-        const alreadyRecorded = crossings.some((c) => distMeters([c.lat, c.lng], crossingPt) <= 35);
-
-        if (!alreadyRecorded) {
-          if (matchedNode) {
-            crossings.push({
-              lat: matchedNode.lat,
-              lng: matchedNode.lng,
-              type: matchedNode.type,
-              name: matchedNode.name || `${roadName} Protected Crossing`,
-              roadName,
-            });
-          } else {
-            crossings.push({
-              lat: crossingPt[0],
-              lng: crossingPt[1],
-              type: 'uncontrolled',
-              name: `${roadName} Uncontrolled Crossing`,
-              roadName,
-            });
-          }
-        }
       }
+      // Short stretches across a fast road are crossings: classified below by the shared-node
+      // check (which also knows whether the route actually reached the other side).
 
       idx = runEnd + 1;
     } else {
@@ -412,6 +415,86 @@ export function evaluateRouteWayTags(
             roadName,
           });
         }
+      }
+    }
+  }
+
+  // At-grade crossings of busy roads. A route crosses a road at the ONE node it shares with it
+  // (the intersection or crosswalk node), so the segment-based check above never saw ordinary
+  // street-to-street crossings. Also catches short offset "jogs" (<= 60 m) across the road.
+  const n = routeNodeIds.length;
+  for (let i = 1; i < n - 1; i++) {
+    const entryId = routeNodeIds[i];
+    const prevId = routeNodeIds[i - 1];
+    for (const w of waysByNodeId.get(entryId) || []) {
+      if (!isBusyRoadForCrossing(w.tags)) continue;
+      const wNodes = new Set(w.nodes);
+      if (wNodes.has(prevId)) continue; // already on this road: not an entry point
+
+      let j = i;
+      let runM = 0;
+      while (j + 1 < n && wNodes.has(routeNodeIds[j + 1])) {
+        const a = nodeCoordsById.get(routeNodeIds[j]);
+        const b = nodeCoordsById.get(routeNodeIds[j + 1]);
+        runM += a && b ? distMeters(a, b) : 15;
+        j++;
+      }
+      if (j >= n - 1 || runM > 60) continue; // route ends on, or travels along, the road
+
+      const before = nodeCoordsById.get(prevId);
+      const after = nodeCoordsById.get(routeNodeIds[j + 1]);
+      const entry = nodeCoordsById.get(entryId);
+      const exit = nodeCoordsById.get(routeNodeIds[j]);
+      if (!entry) continue;
+      let crossed = true;
+      if (j > i) {
+        // Entered and left the road at different nodes: crossed only if we ended on the other side
+        if (!before || !after || !exit) continue;
+        // Signed distance (m) of a point from the entry→exit line (local flat projection)
+        const kx = 111320 * Math.cos((entry[0] * Math.PI) / 180);
+        const ky = 111320;
+        const ex = (exit[1] - entry[1]) * kx;
+        const ey = (exit[0] - entry[0]) * ky;
+        const len = Math.hypot(ex, ey) || 1;
+        const side = (p: [number, number]) =>
+          (ex * ((p[0] - entry[0]) * ky) - ey * ((p[1] - entry[1]) * kx)) / len;
+        const sBefore = side(before);
+        const sAfter = side(after);
+        // Straight through (either end within 3 m of the line) counts as a crossing: safe default
+        crossed = Math.abs(sBefore) < 3 || Math.abs(sAfter) < 3 || sBefore * sAfter < 0;
+      }
+      if (!crossed) continue;
+
+      // Protected if a signal / all-way stop is on the crossing node(s) or within 30 m
+      let protType: 'traffic_signals' | 'stop' | null = null;
+      let protName: string | undefined;
+      let protPt: [number, number] = entry;
+      for (let k = i; k <= j && !protType; k++) {
+        protType = protectedCrossingTypeFromTags(nodeTagsById?.get(routeNodeIds[k]));
+        if (protType) protPt = nodeCoordsById.get(routeNodeIds[k]) || entry;
+      }
+      if (!protType) {
+        let bestD = 30;
+        for (const sc of safeCrossingNodes) {
+          const d = Math.min(distMeters(entry, [sc.lat, sc.lng]), exit ? distMeters(exit, [sc.lat, sc.lng]) : Infinity);
+          if (d <= bestD) {
+            bestD = d;
+            protType = sc.type === 'stop' ? 'stop' : 'traffic_signals';
+            protName = sc.name;
+            protPt = [sc.lat, sc.lng];
+          }
+        }
+      }
+
+      const roadName = w.tags?.name || w.tags?.ref || 'Main Road';
+      const crossing: SafeCrossing = protType
+        ? { lat: protPt[0], lng: protPt[1], type: protType, name: protName || `${roadName} Protected Crossing`, roadName }
+        : { lat: entry[0], lng: entry[1], type: 'uncontrolled', name: `${roadName} Uncontrolled Crossing`, roadName };
+
+      const existingIdx = crossings.findIndex((c) => distMeters([c.lat, c.lng], entry) <= 35);
+      if (existingIdx === -1) crossings.push(crossing);
+      else if (crossings[existingIdx].type === 'uncontrolled' && crossing.type !== 'uncontrolled') {
+        crossings[existingIdx] = crossing;
       }
     }
   }

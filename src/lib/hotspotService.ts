@@ -56,18 +56,30 @@ export function hotspotDistanceKm(a: LatLng, b: LatLng): number {
   return kmBetween(a, b);
 }
 
+export function hotspotBbox(center: LatLng, radiusKm: number): string {
+  const dLat = radiusKm / 111.32;
+  const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
+  return [center.lat - dLat, center.lng - dLng, center.lat + dLat, center.lng + dLng]
+    .map((v) => v.toFixed(5))
+    .join(',');
+}
+
+/**
+ * One query, three separately-capped outputs. A bounding box (not `around`) keeps it fast:
+ * `around` on park relations is very slow on big cities and made the lookup time out.
+ * Ways/relations: tags + bounding box only (small). Trailhead nodes: body (includes lat/lon).
+ */
 export function buildHotspotQuery(center: LatLng, radiusKm: number = HOTSPOT_RADIUS_KM): string {
-  const around = `(around:${Math.round(radiusKm * 1000)},${center.lat.toFixed(5)},${center.lng.toFixed(5)})`;
-  // Ways/relations: tags + bounding box only (small). Trailhead nodes: body (includes lat/lon).
-  return `[out:json][timeout:15];
+  return `[out:json][timeout:20][bbox:${hotspotBbox(center, radiusKm)}];
 (
-  way["leisure"~"^(park|nature_reserve)$"]["name"]${around};
-  relation["leisure"~"^(park|nature_reserve)$"]["name"]${around};
-  way["highway"~"^(cycleway|path|footway|track|bridleway)$"]["name"~"${TRAIL_NAME}",i]${around};
-)->.places;
-node["highway"="trailhead"]["name"]${around}->.trailheads;
-.places out tags bb qt 800;
-.trailheads out body qt 40;`;
+  way["leisure"~"^(park|nature_reserve)$"]["name"];
+  relation["leisure"~"^(park|nature_reserve)$"]["name"];
+)->.areas;
+way["highway"~"^(cycleway|path|footway|track|bridleway)$"]["name"~"${TRAIL_NAME}",i]->.trails;
+node["highway"="trailhead"]["name"]->.trailheads;
+.areas out tags bb 600;
+.trails out tags bb 2000;
+.trailheads out body 40;`;
 }
 
 function normName(name: string): string {
@@ -217,18 +229,29 @@ export async function fetchHotspotCandidates(center: LatLng): Promise<Hotspot[] 
   const cacheKey = `${center.lat.toFixed(2)},${center.lng.toFixed(2)}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
-  try {
-    const data = await queryOverpassJson(buildHotspotQuery(center), {
-      timeoutMs: 10000,
-      totalBudgetMs: 16000,
-      passes: 1,
-    });
-    if (!data || !Array.isArray(data.elements)) return null;
-    const parsed = parseHotspotElements(data.elements, center);
-    cache.set(cacheKey, parsed);
-    return parsed;
-  } catch (err) {
-    console.warn('[Wayline] Hotspot lookup failed (Overpass):', err);
-    return null;
+  // Full 10 km area first; if the servers are slow, a smaller 5 km area
+  for (const radiusKm of [HOTSPOT_RADIUS_KM, 5]) {
+    try {
+      const data = await queryOverpassJson(buildHotspotQuery(center, radiusKm), {
+        timeoutMs: 15000,
+        totalBudgetMs: 22000,
+        passes: 1,
+      });
+      if (!data || !Array.isArray(data.elements)) {
+        console.warn(`[Wayline] Hotspot lookup (${radiusKm} km) got no answer from Overpass`);
+        continue;
+      }
+      // Overpass reports server timeouts as 200 + "remark" with partial/empty results
+      if (typeof data.remark === 'string' && /error|timed out|out of memory/i.test(data.remark)) {
+        console.warn(`[Wayline] Hotspot lookup (${radiusKm} km) failed on the server: ${data.remark}`);
+        continue;
+      }
+      const parsed = parseHotspotElements(data.elements, center);
+      cache.set(cacheKey, parsed);
+      return parsed;
+    } catch (err) {
+      console.warn('[Wayline] Hotspot lookup failed (Overpass):', err);
+    }
   }
+  return null;
 }
