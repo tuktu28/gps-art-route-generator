@@ -9,6 +9,8 @@ import {
   TechnicalSegmentWarning,
 } from '../types/route';
 import { distanceToleranceFraction } from './distanceTolerance';
+import { buildPostpassTrailSql, postpassToOverpassElements, queryPostpass } from './net/postpass';
+import { ensureUnpavedIndex, findUnpavedAlongRoute, getUnpavedIndexFor } from './surfaceIndex';
 import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
 import {
@@ -570,6 +572,34 @@ export async function discoverCorridorAndCrossingContext(
   }
 
   const radiusMeters = Math.min(20000, Math.max(800, Math.round(radiusKm * 1000 * 1.3)));
+  const isTrailActivityEarly = activity === 'hike' || activity === 'mountain_bike';
+
+  // Hike / MTB: trails from Postpass first (public Overpass is overloaded and often returns
+  // nothing, which left hikes and MTB with no trail data). Overpass stays as the backup.
+  if (isTrailActivityEarly && !cachedCorridors) {
+    const fc = await queryPostpass(
+      buildPostpassTrailSql(center, radiusMeters / 1000, activity as 'hike' | 'mountain_bike'),
+      { timeoutMs: 12000 }
+    );
+    if (fc) {
+      try {
+        const fromPostpass = parseCorridorElements(
+          postpassToOverpassElements(fc),
+          center,
+          radiusKm,
+          activity,
+          airportZones
+        );
+        if (fromPostpass.length > 0) {
+          corridorCache.set(corridorKey, fromPostpass);
+          return { corridors: fromPostpass, safeCrossingNodes: cachedCrossings ?? [] };
+        }
+      } catch {
+        // fall through to Overpass
+      }
+    }
+  }
+
   const bbox = formatOverpassBbox(center, radiusMeters);
   // Corridors and crossing nodes are output as SEPARATE sets. Overpass prints nodes before ways,
   // so the old single `out geom 260` was filled by traffic-signal nodes in any city and the
@@ -1155,6 +1185,8 @@ export interface RealRoadPathResult {
   stepUnpavedPoints?: [number, number][];
   /** Road bike: speed-only hint of dirt while the map-data tag check was unavailable (not a reject). */
   suspectUnpaved?: boolean;
+  /** Road bike: surfaces were checked (Overpass tags and/or the Postpass unpaved-path index). */
+  surfaceVerified?: boolean;
   routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
@@ -1500,9 +1532,17 @@ export async function fetchRealRoadPath(
 
       // Surface verdict: real OSM tags when the check worked (plus name-based evidence);
       // speed-only hints count only when the tag check failed.
-      // Speed-only hints never reject (paved walkways look the same); they lower the score instead.
+      // Surface verdict = Overpass tags (if they answered) + dirt words in step names + the Postpass
+      // unpaved-path index (if loaded for this area). Speed-only hints never reject (paved
+      // walkways look the same); they only lower the score when nothing could be verified.
+      const isRoadBikeHere = activity === 'road_bike' || activity === 'bike';
+      const indexCheck = (c: typeof picked) => {
+        if (!isRoadBikeHere) return null;
+        const idx = getUnpavedIndexFor(c.cleanCoords);
+        return idx ? findUnpavedAlongRoute(idx, c.cleanCoords, { withinKm: auditWithinKm }) : null;
+      };
       const unpavedVerdict = (c: typeof picked, a: RouteTagAuditResult) =>
-        a.hasUnpavedTrail || c.hasStrongUnpaved;
+        a.hasUnpavedTrail || c.hasStrongUnpaved || !!indexCheck(c)?.found;
 
       // If Route 0 hit unpaved ways and an alternative exists, check it
       if (
@@ -1518,7 +1558,11 @@ export async function fetchRealRoadPath(
             activity,
             safeCrossingNodes
           );
-          if (!altAudit.auditFailed && !altAudit.hasUnpavedTrail && !altAudit.hasHighSpeedRoad) {
+          const altIndex = indexCheck(alt);
+          const altVerifiedClean = altAudit.auditFailed
+            ? altIndex !== null && !altIndex.found
+            : !altAudit.hasUnpavedTrail && !altAudit.hasHighSpeedRoad && !altIndex?.found;
+          if (altVerifiedClean) {
             chosen = alt;
             audit = altAudit;
             break;
@@ -1526,6 +1570,8 @@ export async function fetchRealRoadPath(
         }
       }
 
+      const chosenIndex = indexCheck(chosen);
+      const surfaceVerified = !audit.auditFailed || chosenIndex !== null;
       return {
         coordinates: chosen.cleanCoords,
         distanceKm: chosen.distKm,
@@ -1534,10 +1580,12 @@ export async function fetchRealRoadPath(
         hasAirportProximity: chosen.hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
         hasUnpavedTrail: unpavedVerdict(chosen, audit),
-        suspectUnpaved: !!audit.auditFailed && chosen.hasStepUnpaved && !chosen.hasStrongUnpaved,
+        suspectUnpaved: !surfaceVerified && chosen.hasStepUnpaved && !chosen.hasStrongUnpaved,
+        surfaceVerified: isRoadBikeHere ? surfaceVerified : undefined,
         stepUnpavedPoints: [
           ...chosen.stepUnpavedPoints,
           ...(audit.unpavedPoints ?? []),
+          ...(chosenIndex?.points ?? []),
         ],
         routeNodeIds: chosen.routeNodeIds,
         audit,
@@ -3609,6 +3657,14 @@ export async function generateFullRoute(params: {
 
   const budget = createRoutingBudget(20, onStatus);
 
+  // Road bike: download the unpaved paths around the start once (Postpass), so every candidate
+  // and the final route can be checked for dirt even when Overpass is down.
+  const isRoadBikeGen = activity === 'road_bike' || activity === 'bike';
+  if (isRoadBikeGen) {
+    onStatus?.('Checking road surfaces…');
+    await ensureUnpavedIndex(startLocation, Math.min(15, targetDistanceKm * 0.55 + 1));
+  }
+
   let rawCoordinates: [number, number][] = [];
   let confidenceScore: number | undefined;
   let safeCrossings: SafeCrossing[] = [];
@@ -3713,14 +3769,15 @@ export async function generateFullRoute(params: {
       : Promise.resolve(null),
   ]);
 
-  // Road bike never rides dirt (R5): if the final real-tag check still finds unpaved surface,
-  // try the next route variant once, and otherwise refuse rather than show a dirt route.
+  // Road bike never rides dirt (R5): if the final real-tag check (Overpass) or the unpaved-path
+  // index (Postpass) still finds unpaved surface, try the next route variant once, and otherwise
+  // refuse rather than show a dirt route.
+  const finalIndex = isRoadBikeGen ? getUnpavedIndexFor(rawCoordinates) : null;
+  const finalIndexMatch = finalIndex ? findUnpavedAlongRoute(finalIndex, rawCoordinates) : null;
   if (
-    (activity === 'road_bike' || activity === 'bike') &&
+    isRoadBikeGen &&
     routeType !== 'gps_art' &&
-    finalAudit &&
-    !finalAudit.auditFailed &&
-    finalAudit.hasUnpavedTrail
+    ((finalAudit && !finalAudit.auditFailed && finalAudit.hasUnpavedTrail) || finalIndexMatch?.found)
   ) {
     if ((params.retryCount ?? 0) < 1) {
       onStatus?.('Avoiding an unpaved section…');
@@ -3735,7 +3792,8 @@ export async function generateFullRoute(params: {
 
   // Road bike: say so when road surfaces couldn't be checked (map-data servers down)
   const surfaceUnverified =
-    (activity === 'road_bike' || activity === 'bike') &&
+    isRoadBikeGen &&
+    !finalIndex &&
     (!finalAudit || !!finalAudit.auditFailed || finalAudit.auditedWayCount === 0);
 
   if (finalAudit && finalAudit.auditedWayCount > 0) {
