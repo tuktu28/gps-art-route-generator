@@ -43,6 +43,7 @@ export function resetThrottleForTests(): void {
   overpassBusy = false;
   overpassWaiters.length = 0;
   lastMirrorWarnAt.clear();
+  overpassOutageUntil = 0;
 }
 
 export function getOrderedOverpassMirrors(): string[] {
@@ -110,6 +111,14 @@ function acquireOverpassSlot(maxWaitMs: number, signal?: AbortSignal): Promise<b
 }
 
 const lastMirrorWarnAt = new Map<string, number>();
+
+// When EVERY mirror just failed, the public servers are down/overloaded (common in 2025-26).
+// Skip Overpass for a minute instead of making each step of route generation wait ~10 s.
+const OVERPASS_OUTAGE_MS = 60 * 1000;
+let overpassOutageUntil = 0;
+export function isOverpassInOutage(): boolean {
+  return Date.now() < overpassOutageUntil;
+}
 function warnMirror(endpoint: string, reason: string): void {
   const now = Date.now();
   if (now - (lastMirrorWarnAt.get(endpoint) ?? 0) < 20000) return;
@@ -126,7 +135,37 @@ export async function queryOverpassJson(
     totalBudgetMs?: number;
     /** Abort (e.g. hotspots when a route starts generating): returns null, no mirror penalty. */
     signal?: AbortSignal;
+    /** Try even during a detected outage (user pressed Retry). */
+    force?: boolean;
   } = {}
+): Promise<any | null> {
+  if (!options.force && isOverpassInOutage()) return null;
+  let attempted = 0;
+  let succeeded = false;
+  try {
+    return await queryOverpassJsonInner(queryBody, options, () => attempted++, () => (succeeded = true));
+  } finally {
+    // Each failed mirror usually burns most of the time budget, so 2+ failures with no answer = outage
+    if (!succeeded && attempted >= 2 && !options.signal?.aborted) {
+      overpassOutageUntil = Date.now() + OVERPASS_OUTAGE_MS;
+      console.warn('[Wayline] All Overpass servers failed; skipping map-data checks for 60 s.');
+    } else if (succeeded) {
+      overpassOutageUntil = 0;
+    }
+  }
+}
+
+async function queryOverpassJsonInner(
+  queryBody: string,
+  options: {
+    timeoutMs?: number;
+    passes?: number;
+    requireElements?: boolean;
+    totalBudgetMs?: number;
+    signal?: AbortSignal;
+  },
+  onAttempt: () => void,
+  onSuccess: () => void
 ): Promise<any | null> {
   const timeoutMs = options.timeoutMs ?? 4500;
   const passes = options.passes ?? 1;
@@ -157,6 +196,7 @@ export async function queryOverpassJson(
         return null;
       }
 
+      onAttempt();
       const controller = new AbortController();
       let timedOut = false;
       const timeoutId = setTimeout(() => {
@@ -199,6 +239,7 @@ export async function queryOverpassJson(
           continue;
         }
 
+        onSuccess(); // the server answered: not an outage, even if the result is empty
         if (options.requireElements && data.elements.length === 0) {
           continue;
         }
