@@ -5,11 +5,13 @@
 
 const nextSlot = new Map<string, number>();
 
+// maps.mail.ru is last: Firefox (Enhanced Tracking Protection) and some networks block it, which
+// showed up as "CORS request did not succeed" and wasted the first try of every lookup.
 export const OVERPASS_MIRRORS = [
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
   'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
   'https://lz4.overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
 export function formatOverpassBbox(
@@ -38,6 +40,9 @@ export function resetThrottleForTests(): void {
   nextSlot.clear();
   mirrorCooldownUntil.clear();
   lastWorkingOverpassMirror = null;
+  overpassBusy = false;
+  overpassWaiters.length = 0;
+  lastMirrorWarnAt.clear();
 }
 
 export function getOrderedOverpassMirrors(): string[] {
@@ -60,6 +65,58 @@ export function getOrderedOverpassMirrors(): string[] {
   ];
 }
 
+// ---------------------------------------------------------------------------
+// One Overpass request at a time. overpass-api.de allows 2 concurrent requests per visitor;
+// hotspots + trail search + route checks used to overlap, got "429 Too Many Requests", and
+// every mirror ended up benched.
+// ---------------------------------------------------------------------------
+let overpassBusy = false;
+const overpassWaiters: Array<() => void> = [];
+
+function releaseOverpassSlot(): void {
+  const next = overpassWaiters.shift();
+  if (next) next();
+  else overpassBusy = false;
+}
+
+function acquireOverpassSlot(maxWaitMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (!overpassBusy) {
+    overpassBusy = true;
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const grant = () => {
+      if (settled) {
+        releaseOverpassSlot();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const giveUp = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const i = overpassWaiters.indexOf(grant);
+      if (i >= 0) overpassWaiters.splice(i, 1);
+      resolve(false);
+    };
+    const timer = setTimeout(giveUp, Math.max(0, maxWaitMs));
+    signal?.addEventListener('abort', giveUp, { once: true });
+    overpassWaiters.push(grant);
+  });
+}
+
+const lastMirrorWarnAt = new Map<string, number>();
+function warnMirror(endpoint: string, reason: string): void {
+  const now = Date.now();
+  if (now - (lastMirrorWarnAt.get(endpoint) ?? 0) < 20000) return;
+  lastMirrorWarnAt.set(endpoint, now);
+  console.warn(`[Wayline] Overpass ${new URL(endpoint).host}: ${reason}`);
+}
+
 export async function queryOverpassJson(
   queryBody: string,
   options: {
@@ -67,14 +124,18 @@ export async function queryOverpassJson(
     passes?: number;
     requireElements?: boolean;
     totalBudgetMs?: number;
+    /** Abort (e.g. hotspots when a route starts generating): returns null, no mirror penalty. */
+    signal?: AbortSignal;
   } = {}
 ): Promise<any | null> {
   const timeoutMs = options.timeoutMs ?? 4500;
   const passes = options.passes ?? 1;
   const totalBudgetMs = options.totalBudgetMs ?? 7000;
   const deadline = Date.now() + totalBudgetMs;
+  const external = options.signal;
 
   for (let pass = 0; pass < passes; pass++) {
+    if (external?.aborted) return null;
     if (Date.now() >= deadline - 750) break;
     if (pass > 0) {
       const pauseMs = Math.min(800, Math.max(0, deadline - Date.now() - 750));
@@ -86,14 +147,24 @@ export async function queryOverpassJson(
     if (mirrors.length === 0) return null;
 
     for (const endpoint of mirrors) {
+      if (external?.aborted) return null;
+      const gotSlot = await acquireOverpassSlot(deadline - Date.now() - 750, external);
+      if (!gotSlot) return null; // waited out the budget behind another lookup (or aborted)
+
       const remainingMs = deadline - Date.now();
-      if (remainingMs < 750) return null;
+      if (remainingMs < 750) {
+        releaseOverpassSlot();
+        return null;
+      }
 
       const controller = new AbortController();
-      const timeoutId = setTimeout(
-        () => controller.abort(),
-        Math.min(timeoutMs, remainingMs)
-      );
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, Math.min(timeoutMs, remainingMs));
+      const onExternalAbort = () => controller.abort();
+      external?.addEventListener('abort', onExternalAbort, { once: true });
       try {
         const res = await throttledFetch(
           endpoint,
@@ -112,8 +183,11 @@ export async function queryOverpassJson(
         clearTimeout(timeoutId);
 
         if (!res.ok) {
-          mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
+          // 429 = busy (rate limit): short bench. Other errors: normal bench.
+          const benchMs = res.status === 429 ? 30 * 1000 : MIRROR_COOLDOWN_MS;
+          mirrorCooldownUntil.set(endpoint, Date.now() + benchMs);
           if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+          warnMirror(endpoint, `HTTP ${res.status}${res.status === 429 ? ' (too many requests)' : ''}`);
           continue;
         }
 
@@ -121,6 +195,7 @@ export async function queryOverpassJson(
         if (!Array.isArray(data?.elements)) {
           mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_COOLDOWN_MS);
           if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+          warnMirror(endpoint, 'unexpected response');
           continue;
         }
 
@@ -133,8 +208,19 @@ export async function queryOverpassJson(
         return data;
       } catch {
         clearTimeout(timeoutId);
-        mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_TIMEOUT_COOLDOWN_MS);
+        if (external?.aborted) return null;
         if (endpoint === lastWorkingOverpassMirror) lastWorkingOverpassMirror = null;
+        if (timedOut) {
+          mirrorCooldownUntil.set(endpoint, Date.now() + MIRROR_TIMEOUT_COOLDOWN_MS);
+          warnMirror(endpoint, 'timed out');
+        } else {
+          // Network / CORS / blocked by the browser: won't fix itself in seconds
+          mirrorCooldownUntil.set(endpoint, Date.now() + 3 * 60 * 1000);
+          warnMirror(endpoint, 'blocked or unreachable from this browser');
+        }
+      } finally {
+        external?.removeEventListener('abort', onExternalAbort);
+        releaseOverpassSlot();
       }
     }
   }
