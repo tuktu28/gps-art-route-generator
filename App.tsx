@@ -83,6 +83,7 @@ export default function App() {
     targetDistanceKm: number;
     gpsArtText?: string;
     unit: DistanceUnit;
+    userPaceSecPerKm?: number;
   }) => {
     setIsLoading(true);
     setRouteError(null);
@@ -96,6 +97,7 @@ export default function App() {
         targetDistanceKm: params.targetDistanceKm,
         gpsArtText: params.gpsArtText,
         unit: params.unit,
+        userPaceSecPerKm: params.userPaceSecPerKm,
         onStatus: (msg) => setLoadingStatus(msg),
       });
 
@@ -453,6 +455,7 @@ export default function App() {
           {/* Bottom Synced Elevation Chart */}
           <ElevationChart
             profile={currentRoute?.elevationProfile || []}
+            elevationAvailable={currentRoute?.elevationAvailable !== false}
             stats={
               currentRoute?.stats || {
                 distanceKm: 0,
