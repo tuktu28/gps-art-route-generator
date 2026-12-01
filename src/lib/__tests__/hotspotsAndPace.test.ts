@@ -44,10 +44,14 @@ describe('Local hotspots', () => {
 
   it('builds one radius query for parks, named trails and trailheads', () => {
     const q = buildHotspotQuery(DENVER);
-    expect(q).toContain('around:10000,39.73920,-104.99030');
+    // Bounding box (fast) instead of a 10 km "around" search (timed out on big cities)
+    expect(q).toMatch(/\[bbox:39\.64\d+,-105\.10\d+,39\.82\d+,-104\.87\d+\]/);
+    expect(q).not.toContain('around:');
     expect(q).toContain('"leisure"~"^(park|nature_reserve)$"');
     expect(q).toContain('"highway"="trailhead"');
-    expect(q).toContain('.places out tags bb');
+    // Separate caps so trails can't crowd out the big parks (and vice versa)
+    expect(q).toContain('.areas out tags bb 600');
+    expect(q).toContain('.trails out tags bb 2000');
     expect(q).toContain('.trailheads out body');
   });
 
