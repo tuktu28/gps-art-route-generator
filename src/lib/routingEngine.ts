@@ -8,6 +8,7 @@ import {
   SafeCrossing,
   TechnicalSegmentWarning,
 } from '../types/route';
+import { distanceToleranceFraction } from './distanceTolerance';
 import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
 import {
@@ -887,46 +888,42 @@ export function isProhibitedFreewayOrRamp(step: any): boolean {
   return false;
 }
 
-export function isLikelyUnpavedRoadBikeStep(step: any, activity: ActivityType): boolean {
-  if (!step || (activity !== 'road_bike' && activity !== 'bike')) return false;
-  if (step.mode === 'pushing bike') return true;
+const DIRT_NAME_RE =
+  /\b(dirt|unpaved|gravel|singletrack|fire\s*road|bridle|horse\s*trail|nature\s*trail|hiking\s*trail|jeep\s*road|atv|ohv|canal\s*(?:road|path|trail|bank)|ditch\s*(?:road|bank)|levee\s*(?:road|trail)|towpath)\b/i;
+const TRAILISH_NAME_RE = /\b(trail|path|track|singletrack|dirt|gravel)\b/i;
 
+/**
+ * Road bike: how strongly an OSRM step suggests dirt.
+ *  - 'strong': the name says so (dirt/gravel/singletrack…) or a named Trail ridden at off-road speed.
+ *  - 'weak'  : speed only (long UNNAMED stretch at walking-a-bike speed). Paved sidewalks, plazas and
+ *              bridge walkways look exactly like this, so weak signals only count when the map-data
+ *              (Overpass) tag check is unavailable.
+ * Named streets and bridges are never flagged by speed (walking a bike against a one-way street or
+ * across a bridge walkway is slow but paved).
+ */
+export function roadBikeStepUnpavedSignal(step: any, activity: ActivityType): 'strong' | 'weak' | null {
+  if (!step || (activity !== 'road_bike' && activity !== 'bike')) return null;
   const name = String(step.name || '').trim();
-  if (
-    name &&
-    /\b(dirt|unpaved|gravel|singletrack|fire\s*road|bridle|horse\s*trail|nature\s*trail|hiking\s*trail|jeep\s*road|atv|ohv|canal\s*(?:road|path|trail|bank)|ditch\s*(?:road|bank)|levee\s*(?:road|trail)|towpath)\b/i.test(
-      name
-    )
-  ) {
-    return true;
-  }
+  const hasLabel = !!name || !!step.ref;
+  if (name && DIRT_NAME_RE.test(name)) return 'strong';
 
   const mType = String(step.maneuver?.type || '');
-  const isTurnOrRoundabout =
-    mType === 'roundabout' || mType === 'rotary' || mType === 'exit roundabout' || mType === 'arrive';
-  if (isTurnOrRoundabout) return false;
-
-  if (typeof step.distance === 'number' && typeof step.duration === 'number' && step.duration > 0) {
-    const speedMps = step.distance / step.duration;
-
-    // Any named "Trail" ridden at off-road speed (<3.4 m/s over >=65m) indicates unpaved trail
-    if (name && /\btrail\b/i.test(name) && step.distance >= 65 && speedMps < 3.4) {
-      return true;
-    }
-
-    // Unnamed connectors/tracks >=90m moving slower than normal paved cycling (~3.1 m/s) or >=65m at <2.2 m/s
-    if (!name && !step.ref) {
-      if (step.distance >= 90 && speedMps < 3.1) return true;
-      if (step.distance >= 65 && speedMps < 2.2) return true;
-    }
-
-    // Any non-roundabout step >=80m crawling below 2.1 m/s (<7.5 km/h) indicates off-road/steps/track
-    if (step.distance >= 80 && speedMps < 2.1) {
-      return true;
-    }
+  if (mType === 'roundabout' || mType === 'rotary' || mType === 'exit roundabout' || mType === 'arrive') {
+    return null;
   }
+  const dist = typeof step.distance === 'number' ? step.distance : 0;
+  const speedMps =
+    typeof step.duration === 'number' && step.duration > 0 ? dist / step.duration : Infinity;
 
-  return false;
+  if (name && /\btrail\b/i.test(name) && dist >= 65 && speedMps < 3.4) return 'strong';
+  if (hasLabel && !TRAILISH_NAME_RE.test(name)) return null; // named street / bridge / greenway
+  if (dist >= 150 && (step.mode === 'pushing bike' || speedMps < 2.6)) return 'weak';
+  return null;
+}
+
+/** Back-compat wrapper (any signal). */
+export function isLikelyUnpavedRoadBikeStep(step: any, activity: ActivityType): boolean {
+  return roadBikeStepUnpavedSignal(step, activity) !== null;
 }
 
 function calculateHeadingDeg(p1: [number, number], p2: [number, number]): number {
@@ -1156,6 +1153,8 @@ export interface RealRoadPathResult {
   hasHighSpeedRoad: boolean;
   hasUnpavedTrail: boolean;
   stepUnpavedPoints?: [number, number][];
+  /** Road bike: speed-only hint of dirt while the map-data tag check was unavailable (not a reject). */
+  suspectUnpaved?: boolean;
   routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
@@ -1227,7 +1226,7 @@ export function findSlowUnpavedStretches(
   rawCoords: [number, number][],
   withinKm?: number,
   maxSpeedMps: number = 2.6,
-  minStretchM: number = 80
+  minStretchM: number = 150
 ): [number, number][] {
   const points: [number, number][] = [];
   const limitM = withinKm && withinKm > 0 ? withinKm * 1000 + 60 : Infinity;
@@ -1252,15 +1251,31 @@ export function findSlowUnpavedStretches(
       coordOffset += Array.isArray(dists) ? dists.length : 0;
       continue;
     }
+    // Which step each segment belongs to: slow segments on NAMED streets/bridges are not dirt
+    const steps: any[] = Array.isArray(leg?.steps) ? leg.steps : [];
+    const stepEnds: number[] = [];
+    let acc = 0;
+    for (const st of steps) {
+      acc += typeof st?.distance === 'number' ? st.distance : 0;
+      stepEnds.push(acc);
+    }
+    let legM = 0;
+    let stepIdx = 0;
     for (let j = 0; j < dists.length; j++) {
       const d = Number(dists[j]);
       const t = Number(durs[j]);
       const idx = coordOffset + j;
       if (cumM > limitM) break;
       cumM += Number.isFinite(d) ? d : 0;
+      const segMid = legM + (Number.isFinite(d) ? d / 2 : 0);
+      legM += Number.isFinite(d) ? d : 0;
+      while (stepIdx < stepEnds.length - 1 && segMid > stepEnds[stepIdx]) stepIdx++;
       if (!Number.isFinite(d) || !Number.isFinite(t) || d <= 0) continue;
+      const st = steps[stepIdx];
+      const stName = String(st?.name || '').trim();
+      const namedPaved = (stName || st?.ref) && !TRAILISH_NAME_RE.test(stName) && !DIRT_NAME_RE.test(stName);
       const speed = t > 0 ? d / t : Infinity;
-      if (speed < maxSpeedMps) {
+      if (speed < maxSpeedMps && !namedPaved) {
         if (runStartIdx < 0) runStartIdx = idx;
         runM += d;
       } else {
@@ -1285,6 +1300,8 @@ function inspectOslRouteCandidate(
   hasProhibitedRamps: boolean;
   hasAirportProximity: boolean;
   hasStepUnpaved: boolean;
+  /** Name-based dirt evidence (always trusted). hasStepUnpaved also includes weak speed-only hints. */
+  hasStrongUnpaved: boolean;
   stepUnpavedPoints: [number, number][];
   routeNodeIds: number[];
 } | null {
@@ -1302,6 +1319,7 @@ function inspectOslRouteCandidate(
   let hasProhibitedRamps = false;
   let hasAirportProximity = false;
   let hasStepUnpaved = false;
+  let hasStrongUnpaved = false;
   const stepUnpavedPoints: [number, number][] = [];
   const routeNodeIds: number[] = [];
 
@@ -1329,8 +1347,10 @@ function inspectOslRouteCandidate(
       if (isAirportInfrastructure(undefined, step.name, step.ref)) {
         hasAirportProximity = true;
       }
-      if (isLikelyUnpavedRoadBikeStep(step, activity)) {
+      const signal = roadBikeStepUnpavedSignal(step, activity);
+      if (signal) {
         hasStepUnpaved = true;
+        if (signal === 'strong') hasStrongUnpaved = true;
         const loc = step.maneuver?.location;
         if (Array.isArray(loc) && typeof loc[1] === 'number' && typeof loc[0] === 'number') {
           const pt: [number, number] = [loc[1], loc[0]];
@@ -1342,9 +1362,8 @@ function inspectOslRouteCandidate(
     }
   }
 
-  // Road bike: per-segment speed check. OSRM's bike profile rides unpaved surfaces and
-  // push-your-bike sections far slower than pavement, so a sustained slow stretch (>= 80 m
-  // below ~9 km/h) is treated as dirt even when the Overpass tag check is unavailable.
+  // Road bike: per-segment speed check (weak signal). A long (>= 150 m) slow stretch that is not
+  // on a named street/bridge counts as possible dirt — but only when the Overpass tag check fails.
   if (activity === 'road_bike' || activity === 'bike') {
     const slow = findSlowUnpavedStretches(route, rawCoords, auditWithinKm);
     if (slow.length > 0) {
@@ -1371,6 +1390,7 @@ function inspectOslRouteCandidate(
     hasProhibitedRamps,
     hasAirportProximity,
     hasStepUnpaved,
+    hasStrongUnpaved,
     stepUnpavedPoints,
     routeNodeIds: trimNodeIdsToDistance(rawCoords, routeNodeIds, auditWithinKm),
   };
@@ -1463,7 +1483,8 @@ export async function fetchRealRoadPath(
           hasProhibitedRamps: picked.hasProhibitedRamps,
           hasAirportProximity: picked.hasAirportProximity,
           hasHighSpeedRoad: false,
-          hasUnpavedTrail: picked.hasStepUnpaved,
+          hasUnpavedTrail: picked.hasStrongUnpaved,
+          suspectUnpaved: picked.hasStepUnpaved && !picked.hasStrongUnpaved,
           stepUnpavedPoints: picked.stepUnpavedPoints,
           routeNodeIds: picked.routeNodeIds,
         };
@@ -1477,15 +1498,21 @@ export async function fetchRealRoadPath(
         safeCrossingNodes
       );
 
-      // If Route 0 hit unpaved ways (by tags OR step heuristics) and an alternative exists, check it
+      // Surface verdict: real OSM tags when the check worked (plus name-based evidence);
+      // speed-only hints count only when the tag check failed.
+      // Speed-only hints never reject (paved walkways look the same); they lower the score instead.
+      const unpavedVerdict = (c: typeof picked, a: RouteTagAuditResult) =>
+        a.hasUnpavedTrail || c.hasStrongUnpaved;
+
+      // If Route 0 hit unpaved ways and an alternative exists, check it
       if (
         (activity === 'road_bike' || activity === 'bike') &&
-        (audit.hasUnpavedTrail || picked.hasStepUnpaved) &&
+        unpavedVerdict(picked, audit) &&
         parsedCandidates.length > 1
       ) {
         for (const alt of parsedCandidates) {
           if (alt === picked) continue;
-          if (alt.hasProhibitedRamps || alt.hasAirportProximity || alt.hasStepUnpaved) continue;
+          if (alt.hasProhibitedRamps || alt.hasAirportProximity || alt.hasStrongUnpaved) continue;
           const altAudit = await auditRouteNodesViaOverpass(
             alt.routeNodeIds,
             activity,
@@ -1506,7 +1533,8 @@ export async function fetchRealRoadPath(
         hasProhibitedRamps: chosen.hasProhibitedRamps || audit.hasProhibitedRamps,
         hasAirportProximity: chosen.hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
-        hasUnpavedTrail: chosen.hasStepUnpaved || audit.hasUnpavedTrail,
+        hasUnpavedTrail: unpavedVerdict(chosen, audit),
+        suspectUnpaved: !!audit.auditFailed && chosen.hasStepUnpaved && !chosen.hasStrongUnpaved,
         stepUnpavedPoints: [
           ...chosen.stepUnpavedPoints,
           ...(audit.unpavedPoints ?? []),
@@ -2340,6 +2368,8 @@ export interface RouteCandidate {
   trailShare: number;
   /** Busy-road crossings with no signal / all-way stop (only counted when the tag check worked). */
   unprotectedCrossings: number;
+  /** Road bike: possible dirt from speed alone (tag check unavailable). Ranked down, not rejected. */
+  suspectUnpaved: boolean;
   /** Waypoints this candidate was routed through (used to re-route via protected crossings). */
   waypoints?: [number, number][];
 }
@@ -2392,6 +2422,7 @@ export function buildRouteCandidate(
     safe: !res.hasHighSpeedRoad && !knownUnpaved,
     knownUnpaved,
     trailShare,
+    suspectUnpaved: isRoadCyclingActivity(activity) && !!res.suspectUnpaved,
     unprotectedCrossings:
       res.audit && !res.audit.auditFailed
         ? res.safeCrossings.filter((c) => c.type === 'uncontrolled').length
@@ -2417,6 +2448,7 @@ export function scoreRouteCandidate(
   }
   let score = diffRatio + (diffRatio > toleranceMargin ? 0.5 : 0);
   if (isRoadCyclingActivity(activity) && c.audit?.auditFailed) score += 0.05; // prefer verified-paved
+  if (c.suspectUnpaved) score += 0.3;
   if (activity === 'run') score += c.unprotectedCrossings * RUN_UNPROTECTED_CROSSING_PENALTY;
   return score;
 }
@@ -2461,7 +2493,24 @@ export function isCandidateGoodEnough(
   if (c.diffKm / Math.max(0.1, targetDistanceKm) > toleranceMargin) return false;
   if (isTrailActivityType(activity) && c.trailShare < 0.5) return false;
   if (activity === 'run' && c.unprotectedCrossings > 0) return false;
+  if (c.suspectUnpaved) return false; // keep looking for a cleaner road-bike loop
   return true;
+}
+
+/**
+ * Loop distance fix-up: moves the loop's turn points toward / away from the start so the
+ * routed distance lands inside the tolerance window. Start/finish stay put.
+ */
+export function scaleLoopWaypoints(
+  waypoints: [number, number][],
+  start: [number, number],
+  factor: number
+): [number, number][] {
+  return waypoints.map((p, i) =>
+    i === 0 || i === waypoints.length - 1
+      ? p
+      : ([start[0] + (p[0] - start[0]) * factor, start[1] + (p[1] - start[1]) * factor] as [number, number])
+  );
 }
 
 /**
@@ -2596,7 +2645,8 @@ export async function generateRoadLoopRoute(
   surfaceType?: string;
 }> {
   let radiusKm = Math.max(0.2, targetDistanceKm / (2 * Math.PI * 1.35));
-  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.08;
+  // ±0.1 mi on short routes, widening to ±5% at 10 mi+ (same window for every activity)
+  const toleranceMargin = distanceToleranceFraction(targetDistanceKm);
 
   const airportZones: AirportZone[] = [];
 
@@ -2670,7 +2720,7 @@ export async function generateRoadLoopRoute(
       });
       if (res && res.coordinates.length > 5) {
         const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
-        recordCandidate(res, cleaned);
+        recordCandidate(res, cleaned, trailWaypoints);
         const dist = calculateTotalDistanceKm(cleaned);
         if (Math.abs(dist - targetDistanceKm) / targetDistanceKm <= toleranceMargin) break;
         // Too short or too long: resize the trail loop and try again
@@ -2802,6 +2852,67 @@ export async function generateRoadLoopRoute(
     }
   }
 
+  // 2c. Distance fix-up: if the best loop is outside the window (±0.1 mi short routes … ±5% at
+  //     10 mi+), shrink / grow its turn points around the start and re-route. Detours to bridges,
+  //     blocks etc. don't scale with loop size, so after the first try the next size is solved from
+  //     the last two results (secant step) instead of assuming distance ∝ size.
+  {
+    const base = currentBest();
+    const baseWps = base?.waypoints;
+    if (base && baseWps && baseWps.length >= 3 && base.diffKm / targetDistanceKm > toleranceMargin) {
+      const samples: { f: number; d: number }[] = [{ f: 1, d: calculateTotalDistanceKm(base.coords) }];
+      for (let fix = 0; fix < 6; fix++) {
+        const best = currentBest();
+        if (!best || best.diffKm / targetDistanceKm <= toleranceMargin) break;
+        if (budget.used >= budget.maxCalls) break;
+        // Closest result below and above the target (a bracket) when we have both
+        const below = samples.filter((x) => x.d < targetDistanceKm).sort((x, y) => y.d - x.d)[0];
+        const above = samples.filter((x) => x.d >= targetDistanceKm).sort((x, y) => x.d - y.d)[0];
+        const near = [...samples].sort(
+          (x, y) => Math.abs(x.d - targetDistanceKm) - Math.abs(y.d - targetDistanceKm)
+        );
+        const [s1, s2] = below && above ? [below, above] : near;
+        let factor: number;
+        if (s2 && Math.abs(s1.d - s2.d) > 0.02) {
+          factor = s1.f + ((targetDistanceKm - s1.d) * (s2.f - s1.f)) / (s2.d - s1.d);
+          // Stay strictly inside a bracket (guards against wild jumps on irregular street grids)
+          if (below && above) {
+            const lo = Math.min(below.f, above.f);
+            const hi = Math.max(below.f, above.f);
+            factor = Math.min(hi - (hi - lo) * 0.1, Math.max(lo + (hi - lo) * 0.1, factor));
+          }
+        } else {
+          factor = s1.f * (targetDistanceKm / Math.max(0.1, s1.d));
+        }
+        factor = Math.max(0.3, Math.min(2.5, factor));
+        if (samples.some((x) => Math.abs(x.f - factor) < 0.01)) break; // no progress possible
+
+        let scaled = scaleLoopWaypoints(baseWps, [start.lat, start.lng], factor);
+        if (trailSegments && trailSegments.length > 0) {
+          const core = trailSegments.filter((sg) => sg.weight >= 0.3);
+          scaled = scaled.map((p, i) => {
+            if (i === 0 || i === scaled.length - 1) return p;
+            const hit = nearestTrailPoint(p, core);
+            return hit && hit.distM < 300 ? hit.pt : p;
+          });
+        }
+        budget.onStatus?.('Fine-tuning loop distance…');
+        const res = await fetchRealRoadPath(scaled, activity, {
+          allowUTurns: isTrailActivity,
+          safeCrossingNodes,
+          preferRoadLayout,
+          airportZones,
+          budget,
+          skipOverpassAudit: skipAudit,
+        });
+        if (!res || res.coordinates.length <= 5 || res.hasProhibitedRamps) break;
+        const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
+        samples.push({ f: factor, d: calculateTotalDistanceKm(cleaned) });
+        recordCandidate(res, cleaned, scaled);
+      }
+    }
+  }
+
   // 3. Relaxed regular-mapping fallback if no strictly safe route succeeded (still NEVER straight lines)
   if (!currentBest() && budget.used < budget.maxCalls) {
     budget.onStatus?.('Trying regular street fallback…');
@@ -2928,7 +3039,8 @@ export async function generateRoadOutAndBackRoute(
   const kmPerLat = 111.0;
   const kmPerLng = 111.0 * Math.cos(latRad);
   const halfTargetKm = targetDistanceKm / 2;
-  const toleranceMargin = activity === 'mountain_bike' ? 0.1 : 0.08;
+  // ±0.1 mi on short routes, widening to ±5% at 10 mi+ (same window for every activity)
+  const toleranceMargin = distanceToleranceFraction(targetDistanceKm);
 
   const airportZones: AirportZone[] = [];
 
@@ -3621,6 +3733,11 @@ export async function generateFullRoute(params: {
     throw new Error(ROAD_BIKE_UNPAVED_MESSAGE);
   }
 
+  // Road bike: say so when road surfaces couldn't be checked (map-data servers down)
+  const surfaceUnverified =
+    (activity === 'road_bike' || activity === 'bike') &&
+    (!finalAudit || !!finalAudit.auditFailed || finalAudit.auditedWayCount === 0);
+
   if (finalAudit && finalAudit.auditedWayCount > 0) {
     safeCrossings = finalAudit.crossings;
     computedTerrainFocus = finalAudit.terrainFocus;
@@ -3686,6 +3803,7 @@ export async function generateFullRoute(params: {
     coordinates: rawCoordinates,
     elevationProfile: eleData.profile,
     elevationAvailable: eleData.elevationSource === 'open-meteo',
+    surfaceUnverified: surfaceUnverified || undefined,
     stats: finalStats,
     safeCrossings,
     technicalWarnings,

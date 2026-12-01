@@ -1,10 +1,14 @@
 import { ActivityType, LatLng } from '../types/route';
-import { queryOverpassJson } from './net/throttle';
+import { throttledFetch } from './net/throttle';
 
 /**
  * Local "Hotspots": popular named parks, trails/greenways, nature areas and trailheads
- * around the entered location, pulled from OpenStreetMap (Overpass, free) and ranked
- * for the selected activity. Example: Denver, CO -> Washington Park, Cherry Creek Trail…
+ * around the entered location, found with Photon (komoot's free OpenStreetMap search — the
+ * same service as the search box) and ranked for the selected activity.
+ * Example: Denver, CO -> Washington Park, Cherry Creek Trail…
+ *
+ * Overpass is no longer used here: the public Overpass servers are overloaded (timeouts / 502s),
+ * and hotspot lookups were competing with route generation for them.
  */
 
 export type HotspotKind = 'park' | 'nature' | 'trail_paved' | 'trail_unpaved' | 'trailhead';
@@ -20,7 +24,7 @@ export interface Hotspot {
   mtb?: boolean;
 }
 
-export const HOTSPOT_RADIUS_KM = 10;
+export const HOTSPOT_RADIUS_KM = 8;
 /** Only refresh the list once the start moves this far from where the list was built. */
 export const HOTSPOT_REFRESH_KM = 3;
 
@@ -37,7 +41,6 @@ const PAVED = new Set([
   'wood',
 ]);
 
-const TRAIL_NAME = 'trail|greenway|greenbelt|path|bikeway|bike way|loop|ridge|canyon|gulch|creek|river|canal|ditch|rail|lake|parkway|singletrack';
 const EXCLUDED_NAME = /\b(dog park|dog run|skate|playground|tot lot|pocket park|parking|golf)\b/i;
 
 const cache = new Map<string, Hotspot[]>();
@@ -54,32 +57,6 @@ function kmBetween(a: LatLng, b: LatLng): number {
 
 export function hotspotDistanceKm(a: LatLng, b: LatLng): number {
   return kmBetween(a, b);
-}
-
-export function hotspotBbox(center: LatLng, radiusKm: number): string {
-  const dLat = radiusKm / 111.32;
-  const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
-  return [center.lat - dLat, center.lng - dLng, center.lat + dLat, center.lng + dLng]
-    .map((v) => v.toFixed(5))
-    .join(',');
-}
-
-/**
- * One query, three separately-capped outputs. A bounding box (not `around`) keeps it fast:
- * `around` on park relations is very slow on big cities and made the lookup time out.
- * Ways/relations: tags + bounding box only (small). Trailhead nodes: body (includes lat/lon).
- */
-export function buildHotspotQuery(center: LatLng, radiusKm: number = HOTSPOT_RADIUS_KM): string {
-  return `[out:json][timeout:20][bbox:${hotspotBbox(center, radiusKm)}];
-(
-  way["leisure"~"^(park|nature_reserve)$"]["name"];
-  relation["leisure"~"^(park|nature_reserve)$"]["name"];
-)->.areas;
-way["highway"~"^(cycleway|path|footway|track|bridleway)$"]["name"~"${TRAIL_NAME}",i]->.trails;
-node["highway"="trailhead"]["name"]->.trailheads;
-.areas out tags bb 600;
-.trails out tags bb 2000;
-.trailheads out body 40;`;
 }
 
 function normName(name: string): string {
@@ -221,37 +198,91 @@ export function rankHotspots(candidates: Hotspot[], activity: ActivityType, limi
   return picked;
 }
 
+const PHOTON_URL = 'https://photon.komoot.io/api/';
+const HOTSPOT_TRAIL_HIGHWAYS = /^(cycleway|path|footway|track|bridleway)$/;
+
+/** Photon searches: each is a name word + an OpenStreetMap tag filter, limited to the area. */
+export const HOTSPOT_PHOTON_SEARCHES: { q: string; osmTag: string }[] = [
+  { q: 'park', osmTag: 'leisure:park' },
+  { q: 'trail', osmTag: 'highway' },
+  { q: 'greenway', osmTag: 'highway' },
+  { q: 'trailhead', osmTag: 'highway:trailhead' },
+];
+
+export function buildPhotonHotspotUrl(center: LatLng, search: { q: string; osmTag: string }, radiusKm = HOTSPOT_RADIUS_KM): string {
+  const dLat = radiusKm / 111.32;
+  const dLng = radiusKm / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
+  const bbox = [center.lng - dLng, center.lat - dLat, center.lng + dLng, center.lat + dLat]
+    .map((v) => v.toFixed(5))
+    .join(',');
+  return (
+    `${PHOTON_URL}?q=${encodeURIComponent(search.q)}` +
+    `&lat=${center.lat.toFixed(5)}&lon=${center.lng.toFixed(5)}` +
+    `&bbox=${bbox}&osm_tag=${encodeURIComponent(search.osmTag)}&limit=40&lang=en`
+  );
+}
+
+/** Photon GeoJSON features -> the element shape parseHotspotElements understands. */
+export function photonFeaturesToElements(features: any[]): any[] {
+  const out: any[] = [];
+  for (const f of Array.isArray(features) ? features : []) {
+    const p = f?.properties || {};
+    const coords = f?.geometry?.coordinates;
+    const name = typeof p.name === 'string' ? p.name : '';
+    if (!name || !Array.isArray(coords)) continue;
+    const key = String(p.osm_key || '');
+    const value = String(p.osm_value || '');
+    if (key === 'highway' && !HOTSPOT_TRAIL_HIGHWAYS.test(value) && value !== 'trailhead') continue;
+    if (key === 'leisure' && value !== 'park' && value !== 'nature_reserve') continue;
+    if (key !== 'highway' && key !== 'leisure') continue;
+    const tags = { [key]: value, name };
+    const [lon, lat] = coords;
+    if (p.osm_type === 'N' || value === 'trailhead') {
+      out.push({ type: 'node', id: p.osm_id, lat, lon, tags });
+      continue;
+    }
+    const ext = p.extent; // [minLon, maxLat, maxLon, minLat]
+    const bounds =
+      Array.isArray(ext) && ext.length === 4
+        ? { minlon: ext[0], maxlat: ext[1], maxlon: ext[2], minlat: ext[3] }
+        : { minlat: lat - 0.0003, maxlat: lat + 0.0003, minlon: lon - 0.0003, maxlon: lon + 0.0003 };
+    out.push({ type: p.osm_type === 'R' ? 'relation' : 'way', id: p.osm_id, tags, bounds });
+  }
+  return out;
+}
+
 /**
  * Fetches hotspot candidates around a location (cached per ~1 km cell).
- * Returns null when the map servers can't be reached (caller keeps the default list).
+ * Returns null when the search service can't be reached (caller shows a Retry chip).
  */
-export async function fetchHotspotCandidates(center: LatLng): Promise<Hotspot[] | null> {
+export async function fetchHotspotCandidates(
+  center: LatLng,
+  signal?: AbortSignal
+): Promise<Hotspot[] | null> {
   const cacheKey = `${center.lat.toFixed(2)},${center.lng.toFixed(2)}`;
   const cached = cache.get(cacheKey);
   if (cached) return cached;
-  // Full 10 km area first; if the servers are slow, a smaller 5 km area
-  for (const radiusKm of [HOTSPOT_RADIUS_KM, 5]) {
+
+  const elements: any[] = [];
+  let answered = 0;
+  for (const search of HOTSPOT_PHOTON_SEARCHES) {
+    if (signal?.aborted) return null;
     try {
-      const data = await queryOverpassJson(buildHotspotQuery(center, radiusKm), {
-        timeoutMs: 15000,
-        totalBudgetMs: 22000,
-        passes: 1,
-      });
-      if (!data || !Array.isArray(data.elements)) {
-        console.warn(`[Wayline] Hotspot lookup (${radiusKm} km) got no answer from Overpass`);
+      const res = await throttledFetch(buildPhotonHotspotUrl(center, search), { signal }, 1100, 1);
+      if (!res.ok) {
+        console.warn(`[Wayline] Hotspot search "${search.q}" failed (Photon HTTP ${res.status})`);
         continue;
       }
-      // Overpass reports server timeouts as 200 + "remark" with partial/empty results
-      if (typeof data.remark === 'string' && /error|timed out|out of memory/i.test(data.remark)) {
-        console.warn(`[Wayline] Hotspot lookup (${radiusKm} km) failed on the server: ${data.remark}`);
-        continue;
-      }
-      const parsed = parseHotspotElements(data.elements, center);
-      cache.set(cacheKey, parsed);
-      return parsed;
+      const data = await res.json();
+      answered++;
+      elements.push(...photonFeaturesToElements(data?.features));
     } catch (err) {
-      console.warn('[Wayline] Hotspot lookup failed (Overpass):', err);
+      if (signal?.aborted) return null;
+      console.warn(`[Wayline] Hotspot search "${search.q}" failed (Photon):`, err);
     }
   }
-  return null;
+  if (answered === 0) return null;
+  const parsed = parseHotspotElements(elements, center);
+  cache.set(cacheKey, parsed);
+  return parsed;
 }

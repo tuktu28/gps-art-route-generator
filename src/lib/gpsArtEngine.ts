@@ -1,4 +1,5 @@
 import { ActivityType, LatLng, SafeCrossing } from '../types/route';
+import { distanceToleranceFraction } from './distanceTolerance';
 import { CONTINUOUS_GLYPHS } from './glyphEngine';
 import { formatOverpassBbox, queryOverpassJson, RoutingBudget } from './net/throttle';
 import {
@@ -430,6 +431,8 @@ export async function generateRoadGpsArtRoute(params: {
 
   budget.onStatus?.('Scanning local street grid for GPS Art…');
 
+  // ±0.1 mi on short routes, widening to ±5% at 10 mi+
+  const distTolerance = distanceToleranceFraction(targetDistanceKm);
   const queryRadiusM = Math.min(5500, Math.max(1400, Math.round(targetDistanceKm * 500)));
   const segments =
     preloadedSegments ??
@@ -596,7 +599,7 @@ export async function generateRoadGpsArtRoute(params: {
       passesSafety,
     });
 
-    if (passesSafety && fitScore >= 82 && distErrorRatio <= 0.08) {
+    if (passesSafety && fitScore >= 82 && distErrorRatio <= distTolerance) {
       break;
     }
   }
@@ -619,11 +622,11 @@ export async function generateRoadGpsArtRoute(params: {
 
   let winner = pool[0];
 
-  // C-8 / C-9: Single quick scale calibration pass if distance error > 8%
-  for (let tune = 0; tune < 1; tune++) {
-    if (winner.distErrorRatio <= 0.08 || budget.used >= budget.maxCalls) break;
+  // C-8 / C-9: up to 3 scale calibration passes until the distance lands inside the window
+  for (let tune = 0; tune < 3; tune++) {
+    if (winner.distErrorRatio <= distTolerance || budget.used >= budget.maxCalls) break;
     const ratio = targetDistanceKm / Math.max(0.1, winner.routed.distanceKm);
-    const nextScaleKm = Math.max(0.06, winner.placement.scaleKm * Math.sqrt(ratio) * 0.95);
+    const nextScaleKm = Math.max(0.06, winner.placement.scaleKm * Math.pow(ratio, 0.9));
     const rebuilt = buildGridAlignedWaypoints(
       clean,
       winner.placement.anchor,
@@ -631,7 +634,7 @@ export async function generateRoadGpsArtRoute(params: {
       winner.placement.angleDeg
     );
 
-    budget.onStatus?.('Calibrating GPS Art distance (±5%)…');
+    budget.onStatus?.('Calibrating GPS Art distance…');
     const tunedRouted = await routeWaypointsFn(rebuilt.waypoints);
     if (!tunedRouted || tunedRouted.coordinates.length < 4) break;
     if (tunedRouted.hasProhibitedRamps || tunedRouted.hasAirportProximity) break;
