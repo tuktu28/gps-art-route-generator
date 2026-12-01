@@ -8,8 +8,17 @@ import {
 } from '../types/route';
 import { throttledFetch } from '../lib/net/throttle';
 import {
+  fetchHotspotCandidates,
+  Hotspot,
+  HOTSPOT_REFRESH_KM,
+  hotspotDistanceKm,
+  rankHotspots,
+} from '../lib/hotspotService';
+import { distanceFromTimeGoalKm, KM_PER_MI } from '../lib/paceGoal';
+import {
   AlertTriangle,
   Bike,
+  Clock,
   Compass,
   Footprints,
   Info,
@@ -37,6 +46,7 @@ interface RouteFormProps {
     targetDistanceKm: number;
     gpsArtText?: string;
     unit: DistanceUnit;
+    userPaceSecPerKm?: number;
   }) => Promise<void>;
   isLoading: boolean;
   loadingStatus?: string;
@@ -53,6 +63,26 @@ const PRESET_CITIES = [
   { name: 'Seine River, Paris', lat: 48.856614, lng: 2.352222 },
   { name: 'Boulder Trails, Colorado', lat: 40.014986, lng: -105.270546 },
 ];
+
+const DEFAULT_START = PRESET_CITIES[0];
+const MIN_GOAL_DISTANCE = 0.5;
+const MAX_GOAL_DISTANCE = 150;
+
+/** Run & Hike use pace (min per mile/km); bikes use average speed (mph / km/h). */
+type PacedActivity = 'run' | 'hike';
+type SpeedActivity = 'road_bike' | 'mountain_bike';
+const DEFAULT_PACE_SEC_PER_KM: Record<PacedActivity, number> = {
+  run: (10 * 60 + 30) / KM_PER_MI, // 10:30 per mile
+  hike: (20 * 60) / KM_PER_MI, // 20:00 per mile
+};
+const DEFAULT_SPEED_KMH: Record<SpeedActivity, number> = {
+  road_bike: 16 * KM_PER_MI, // 16 mph
+  mountain_bike: 9 * KM_PER_MI, // 9 mph
+};
+
+function usesSpeed(a: ActivityType): a is SpeedActivity | 'bike' {
+  return a === 'road_bike' || a === 'mountain_bike' || a === 'bike';
+}
 
 const GPS_ART_SHAPES = [
   'HEART',
@@ -110,6 +140,12 @@ function formatPhotonAddress(feature: PhotonFeature): string {
   return unique.join(', ') || 'Selected Location';
 }
 
+/** "Denver, Colorado" style label used to name hotspots. */
+function areaLabelOf(feature: PhotonFeature): string {
+  const p = feature.properties || {};
+  return (p.city || p.town || p.village || p.county || p.state || p.name || '').trim();
+}
+
 export const RouteForm: React.FC<RouteFormProps> = ({
   onGenerate,
   isLoading,
@@ -120,7 +156,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   onUnitChange,
 }) => {
   // Form States
-  const [addressQuery, setAddressQuery] = useState<string>('Central Park, NYC');
+  // Starts on Central Park (map + default start) but the search box itself is empty
+  const [addressQuery, setAddressQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<PhotonFeature[]>([]);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [showDropdown, setShowDropdown] = useState<boolean>(false);
@@ -130,6 +167,21 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const [routeType, setRouteType] = useState<RouteType>('loop');
   const [gpsArtText, setGpsArtText] = useState<string>('RUNNING');
   const [distanceValue, setDistanceValue] = useState<number>(5.0);
+
+  // Time & Pace goal ("run 45 min at 10:30/mi" -> distance)
+  const [goalMode, setGoalMode] = useState<'distance' | 'time'>('distance');
+  const [goalHours, setGoalHours] = useState<number>(0);
+  const [goalMinutes, setGoalMinutes] = useState<number>(45);
+  const [paceSecPerKm, setPaceSecPerKm] = useState<Record<PacedActivity, number>>(DEFAULT_PACE_SEC_PER_KM);
+  const [speedKmh, setSpeedKmh] = useState<Record<SpeedActivity, number>>(DEFAULT_SPEED_KMH);
+
+  // Local hotspots (default world list until the user picks a place)
+  const [localHotspots, setLocalHotspots] = useState<Hotspot[] | null>(null);
+  const [hotspotsLoading, setHotspotsLoading] = useState<boolean>(false);
+  const [areaLabel, setAreaLabel] = useState<string>('');
+  const hotspotAnchorRef = useRef<LatLng | null>(null);
+  const skipHotspotRefreshRef = useRef<boolean>(false);
+  const [hotspotCandidates, setHotspotCandidates] = useState<Hotspot[] | null>(null);
 
   const searchDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
@@ -173,6 +225,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       setShowDropdown(true);
       if (cached.length > 0) {
         const [lng, lat] = cached[0].geometry.coordinates;
+        setAreaLabel(areaLabelOf(cached[0]));
         onLocationChange({ lat, lng }, formatPhotonAddress(cached[0]));
       }
       return;
@@ -197,6 +250,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           if (features.length > 0) {
             const [firstLng, firstLat] = features[0].geometry.coordinates;
             if (Number.isFinite(firstLat) && Number.isFinite(firstLng)) {
+              setAreaLabel(areaLabelOf(features[0]));
               onLocationChange({ lat: firstLat, lng: firstLng }, formatPhotonAddress(features[0]));
             }
           }
@@ -219,6 +273,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const handleSelectPhotonResult = (feature: PhotonFeature) => {
     const [lng, lat] = feature.geometry.coordinates;
     const formatted = formatPhotonAddress(feature);
+    setAreaLabel(areaLabelOf(feature));
     onLocationChange({ lat, lng }, formatted);
     setAddressQuery(formatted);
     setShowDropdown(false);
@@ -230,6 +285,59 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     setShowDropdown(false);
     setGeoError(null);
   };
+
+  const handleSelectHotspot = (spot: Hotspot) => {
+    // Picking a hotspot moves the pin inside the same area: keep the current list
+    skipHotspotRefreshRef.current = true;
+    const label = areaLabel && !spot.name.includes(areaLabel) ? `${spot.name}, ${areaLabel}` : spot.name;
+    onLocationChange({ lat: spot.lat, lng: spot.lng }, label);
+    setAddressQuery(label);
+    setShowDropdown(false);
+    setGeoError(null);
+  };
+
+  // Refresh hotspots when the start moves to a new area (search, GPS, or a far map click)
+  useEffect(() => {
+    if (skipHotspotRefreshRef.current) {
+      skipHotspotRefreshRef.current = false;
+      return;
+    }
+    const isDefaultStart =
+      hotspotAnchorRef.current === null &&
+      hotspotDistanceKm(selectedLocation, DEFAULT_START) < 0.05;
+    if (isDefaultStart) return; // nothing entered yet: keep the default list
+    if (
+      hotspotAnchorRef.current &&
+      hotspotDistanceKm(selectedLocation, hotspotAnchorRef.current) < HOTSPOT_REFRESH_KM
+    ) {
+      return;
+    }
+    if (isLoading) return; // don't compete with route generation for the map servers
+
+    let cancelled = false;
+    const loc = { ...selectedLocation };
+    const timer = setTimeout(async () => {
+      setHotspotsLoading(true);
+      const found = await fetchHotspotCandidates(loc);
+      if (cancelled) return;
+      setHotspotsLoading(false);
+      if (found) {
+        hotspotAnchorRef.current = loc;
+        setHotspotCandidates(found);
+      }
+      // found === null (servers unreachable): keep whatever list is showing; retry on next move
+    }, 1200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      setHotspotsLoading(false);
+    };
+  }, [selectedLocation, isLoading]);
+
+  // Re-rank for the selected activity (no extra network calls)
+  useEffect(() => {
+    setLocalHotspots(hotspotCandidates ? rankHotspots(hotspotCandidates, activity) : null);
+  }, [hotspotCandidates, activity]);
 
   const handleGeolocate = () => {
     setGeoError(null);
@@ -257,18 +365,63 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     });
   };
 
+  // ---- Time & Pace -------------------------------------------------------
+  const unitKm = unit === 'km' ? 1 : KM_PER_MI;
+  const speedMode = usesSpeed(activity);
+  const pacedKey: PacedActivity = activity === 'hike' ? 'hike' : 'run';
+  const speedKey: SpeedActivity = activity === 'mountain_bike' ? 'mountain_bike' : 'road_bike';
+  const currentPaceSecPerKm = speedMode ? 3600 / speedKmh[speedKey] : paceSecPerKm[pacedKey];
+
+  const paceSecPerUnit = Math.round(paceSecPerKm[pacedKey] * unitKm);
+  const paceMin = Math.floor(paceSecPerUnit / 60);
+  const paceSec = paceSecPerUnit % 60;
+  const speedPerUnit = Math.round((speedKmh[speedKey] / unitKm) * 10) / 10;
+
+  const setPace = (min: number, sec: number) => {
+    const total = Math.max(0, min) * 60 + Math.max(0, Math.min(59, sec));
+    if (total > 0) setPaceSecPerKm((prev) => ({ ...prev, [pacedKey]: total / unitKm }));
+  };
+  const setSpeed = (v: number) => {
+    if (v > 0) setSpeedKmh((prev) => ({ ...prev, [speedKey]: v * unitKm }));
+  };
+
+  const goalTotalMinutes = Math.max(0, goalHours) * 60 + Math.max(0, goalMinutes);
+  const timeGoalDistanceKm = distanceFromTimeGoalKm(goalTotalMinutes, currentPaceSecPerKm);
+  const timeGoalDistanceInUnit = Math.round((timeGoalDistanceKm / unitKm) * 100) / 100;
+  const timeGoalError =
+    goalMode !== 'time'
+      ? null
+      : goalTotalMinutes <= 0
+      ? 'Enter a time goal.'
+      : timeGoalDistanceInUnit < MIN_GOAL_DISTANCE
+      ? `That's only ${timeGoalDistanceInUnit} ${unit}. Minimum is ${MIN_GOAL_DISTANCE} ${unit}.`
+      : timeGoalDistanceInUnit > MAX_GOAL_DISTANCE
+      ? `That works out to ${timeGoalDistanceInUnit} ${unit}. Maximum is ${MAX_GOAL_DISTANCE} ${unit}.`
+      : null;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const distanceInKm = unit === 'km' ? distanceValue : distanceValue * 1.60934;
+    if (timeGoalError) return;
+    const distanceInKm =
+      goalMode === 'time' ? timeGoalDistanceKm : unit === 'km' ? distanceValue : distanceValue * KM_PER_MI;
+
+    // Search box can be empty (default start): describe the pin instead
+    const typed = addressQuery.trim();
+    const startingAddress =
+      typed ||
+      (hotspotDistanceKm(selectedLocation, DEFAULT_START) < 0.05
+        ? DEFAULT_START.name
+        : `Pin (${selectedLocation.lat.toFixed(4)}, ${selectedLocation.lng.toFixed(4)})`);
 
     await onGenerate({
       startLocation: selectedLocation,
-      startingAddress: addressQuery,
+      startingAddress,
       activity,
       routeType,
       targetDistanceKm: distanceInKm,
       gpsArtText: routeType === 'gps_art' ? gpsArtText : undefined,
       unit,
+      userPaceSecPerKm: goalMode === 'time' ? currentPaceSecPerKm : undefined,
     });
   };
 
@@ -329,8 +482,30 @@ export const RouteForm: React.FC<RouteFormProps> = ({
 
         {/* Quick hotspots row */}
         <div className="flex items-center gap-1.5 overflow-x-auto py-1 scrollbar-none">
-          <span className="text-[10px] text-stone-500 dark:text-stone-400 font-medium whitespace-nowrap">Hotspots:</span>
-          {PRESET_CITIES.map((city) => (
+          <span
+            className="text-[10px] text-stone-500 dark:text-stone-400 font-medium whitespace-nowrap"
+            title={localHotspots && areaLabel ? `Popular spots near ${areaLabel}` : undefined}
+          >
+            Hotspots:
+          </span>
+          {hotspotsLoading && (
+            <Loader2 className="w-3 h-3 text-[#2D4F3E] dark:text-[#7EB89B] animate-spin shrink-0" />
+          )}
+          {localHotspots && localHotspots.length === 0 && !hotspotsLoading && (
+            <span className="text-[10px] text-stone-400 whitespace-nowrap">None found nearby</span>
+          )}
+          {localHotspots?.map((spot) => (
+            <button
+              key={`${spot.name}_${spot.lat.toFixed(4)}`}
+              type="button"
+              onClick={() => handleSelectHotspot(spot)}
+              title={`${spot.name} (${spot.distanceKm.toFixed(1)} km away)`}
+              className="px-2 py-0.5 rounded-md bg-[#F4EFE6] dark:bg-[#25302A] hover:bg-[#EAE4D7] dark:hover:bg-[#324038] text-[10px] text-stone-700 dark:text-stone-300 whitespace-nowrap border border-[#E5DFD3] dark:border-[#2E3C34] transition-colors cursor-pointer"
+            >
+              {spot.name.length > 28 ? `${spot.name.slice(0, 27)}…` : spot.name}
+            </button>
+          ))}
+          {!localHotspots && PRESET_CITIES.map((city) => (
             <button
               key={city.name}
               type="button"
@@ -559,9 +734,28 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       {/* 5. Target Distance: Now shown for all route types */}
       <div className="flex flex-col gap-2.5 p-3.5 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-sm">
         <div className="flex items-center justify-between">
-          <label htmlFor="target-distance-input" className="text-xs font-semibold text-stone-700 dark:text-stone-300">
-            Target Distance
-          </label>
+          <div className="flex items-center rounded-lg bg-[#F4EFE6] dark:bg-[#121614] p-0.5 border border-[#E5DFD3] dark:border-[#2E3C34]">
+            <button
+              type="button"
+              id="goal-mode-distance-btn"
+              onClick={() => setGoalMode('distance')}
+              className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
+                goalMode === 'distance' ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+              }`}
+            >
+              Target Distance
+            </button>
+            <button
+              type="button"
+              id="goal-mode-time-btn"
+              onClick={() => setGoalMode('time')}
+              className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer flex items-center gap-1 ${
+                goalMode === 'time' ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+              }`}
+            >
+              <Clock className="w-3 h-3" /> Time &amp; Pace
+            </button>
+          </div>
             <div className="flex items-center rounded-lg bg-[#F4EFE6] dark:bg-[#121614] p-0.5 border border-[#E5DFD3] dark:border-[#2E3C34]">
               <button
                 type="button"
@@ -586,6 +780,105 @@ export const RouteForm: React.FC<RouteFormProps> = ({
             </div>
           </div>
 
+          {goalMode === 'time' && (
+            <div className="flex flex-col gap-2">
+              <div className="grid grid-cols-2 gap-2">
+                {/* Time goal */}
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] text-stone-500 font-medium">Time goal</span>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      id="goal-hours-input"
+                      aria-label="Hours"
+                      min="0"
+                      max="24"
+                      value={goalHours}
+                      onChange={(e) => setGoalHours(Math.max(0, parseInt(e.target.value, 10) || 0))}
+                      className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
+                    />
+                    <span className="text-[10px] font-mono text-stone-400">h</span>
+                    <input
+                      type="number"
+                      id="goal-minutes-input"
+                      aria-label="Minutes"
+                      min="0"
+                      max="59"
+                      value={goalMinutes}
+                      onChange={(e) => setGoalMinutes(Math.max(0, Math.min(59, parseInt(e.target.value, 10) || 0)))}
+                      className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
+                    />
+                    <span className="text-[10px] font-mono text-stone-400">min</span>
+                  </div>
+                </div>
+
+                {/* Pace (run/hike) or average speed (bikes) */}
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] text-stone-500 font-medium">
+                    {speedMode ? 'Average speed' : 'Pace'}
+                  </span>
+                  {speedMode ? (
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        id="goal-speed-input"
+                        aria-label="Average speed"
+                        min="1"
+                        max="60"
+                        step="0.5"
+                        value={speedPerUnit}
+                        onChange={(e) => setSpeed(parseFloat(e.target.value) || 0)}
+                        className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
+                      />
+                      <span className="text-[10px] font-mono text-stone-400 whitespace-nowrap">
+                        {unit === 'mi' ? 'mph' : 'km/h'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        id="goal-pace-min-input"
+                        aria-label="Pace minutes"
+                        min="1"
+                        max="99"
+                        value={paceMin}
+                        onChange={(e) => setPace(parseInt(e.target.value, 10) || 0, paceSec)}
+                        className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
+                      />
+                      <span className="text-xs font-mono text-stone-400">:</span>
+                      <input
+                        type="number"
+                        id="goal-pace-sec-input"
+                        aria-label="Pace seconds"
+                        min="0"
+                        max="59"
+                        value={String(paceSec).padStart(2, '0')}
+                        onChange={(e) => setPace(paceMin, parseInt(e.target.value, 10) || 0)}
+                        className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
+                      />
+                      <span className="text-[10px] font-mono text-stone-400 whitespace-nowrap">/{unit}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {timeGoalError ? (
+                <div className="text-[11px] text-amber-700 dark:text-amber-400 px-1">{timeGoalError}</div>
+              ) : (
+                <div className="text-[11px] text-stone-600 dark:text-stone-300 px-1">
+                  Route distance:{' '}
+                  <strong className="font-mono text-[#2D4F3E] dark:text-[#7EB89B]">
+                    {timeGoalDistanceInUnit} {unit}
+                  </strong>
+                  <span className="text-stone-400"> · final route may differ by a few percent</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {goalMode === 'distance' && (
+          <>
           {/* Dedicated Numeric Input Box with Steppers */}
           <div className="flex items-center gap-2">
             <button
@@ -645,6 +938,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
               </button>
             ))}
           </div>
+          </>
+          )}
         </div>
       </div>
 
@@ -662,7 +957,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       <button
         type="submit"
         id="generate-route-submit-btn"
-        disabled={isLoading}
+        disabled={isLoading || !!timeGoalError}
         className="w-full mt-auto pt-3.5 pb-3.5 px-4 rounded-xl bg-[#2D4F3E] hover:bg-[#233F31] active:bg-[#1C3328] text-white font-bold text-sm tracking-wide shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {isLoading ? (
