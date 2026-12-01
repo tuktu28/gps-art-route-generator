@@ -57,6 +57,8 @@ export interface GeneratedRoute {
   elevationProfile: ElevationPoint[];
   /** False when real elevation could not be loaded; the chart then says so instead of drawing 0 m. */
   elevationAvailable?: boolean;
+  /** Road bike: road surfaces couldn't be checked (free map-data servers unavailable). */
+  surfaceUnverified?: boolean;
   stats: RouteStats;
   safeCrossings?: SafeCrossing[];
   technicalWarnings?: TechnicalSegmentWarning[];
