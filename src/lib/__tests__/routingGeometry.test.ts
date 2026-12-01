@@ -224,9 +224,21 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(
       isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Dirt Fire Road', distance: 200, duration: 50 }, 'road_bike')
     ).toBe(true);
+    // Short unnamed slow bits are sidewalk / plaza connectors (paved), not dirt
     expect(
       isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: '', distance: 120, duration: 60, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(false);
+    // ...but a long unnamed crawl is still a (weak) dirt hint
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: '', distance: 300, duration: 150, maneuver: { type: 'turn' } }, 'road_bike')
     ).toBe(true);
+    // Walking a bike across a named bridge walkway / against a one-way street is slow but paved
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'pushing bike', name: 'Robert F. Kennedy Bridge', distance: 900, duration: 540, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(false);
+    expect(
+      isLikelyUnpavedRoadBikeStep({ mode: 'pushing bike', name: '31st Street', distance: 250, duration: 150, maneuver: { type: 'turn' } }, 'road_bike')
+    ).toBe(false);
     expect(
       isLikelyUnpavedRoadBikeStep({ mode: 'cycling', name: 'Main St', distance: 400, duration: 85, maneuver: { type: 'turn' } }, 'road_bike')
     ).toBe(false);

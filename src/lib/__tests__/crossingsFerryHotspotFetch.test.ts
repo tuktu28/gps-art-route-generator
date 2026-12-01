@@ -208,7 +208,7 @@ describe('Hotspot lookup resilience', () => {
       return { elements: [], remark: 'runtime error: Query timed out in "query" at line 3 after 21 seconds.' };
     };
     expect(await fetchHotspotCandidates({ lat: 51.1, lng: 0.2 })).toBeNull();
-    expect(queries).toHaveLength(2); // 10 km, then 5 km
+    expect(queries).toHaveLength(2); // 8 km, then 4 km
 
     // Next time the server answers: results come through (the failure was not cached)
     mocks.overpass = () => ({
