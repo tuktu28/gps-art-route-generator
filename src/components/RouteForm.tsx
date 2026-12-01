@@ -178,6 +178,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   // Local hotspots (default world list until the user picks a place)
   const [localHotspots, setLocalHotspots] = useState<Hotspot[] | null>(null);
   const [hotspotsLoading, setHotspotsLoading] = useState<boolean>(false);
+  const [hotspotsFailed, setHotspotsFailed] = useState<boolean>(false);
+  const [hotspotRetryNonce, setHotspotRetryNonce] = useState<number>(0);
   const [areaLabel, setAreaLabel] = useState<string>('');
   const hotspotAnchorRef = useRef<LatLng | null>(null);
   const skipHotspotRefreshRef = useRef<boolean>(false);
@@ -318,21 +320,24 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     const loc = { ...selectedLocation };
     const timer = setTimeout(async () => {
       setHotspotsLoading(true);
+      setHotspotsFailed(false);
       const found = await fetchHotspotCandidates(loc);
       if (cancelled) return;
       setHotspotsLoading(false);
       if (found) {
         hotspotAnchorRef.current = loc;
         setHotspotCandidates(found);
+      } else {
+        // Map servers unreachable: say so (with a Retry chip) instead of silently keeping the old list
+        setHotspotsFailed(true);
       }
-      // found === null (servers unreachable): keep whatever list is showing; retry on next move
     }, 1200);
     return () => {
       cancelled = true;
       clearTimeout(timer);
       setHotspotsLoading(false);
     };
-  }, [selectedLocation, isLoading]);
+  }, [selectedLocation, isLoading, hotspotRetryNonce]);
 
   // Re-rank for the selected activity (no extra network calls)
   useEffect(() => {
@@ -490,6 +495,20 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           </span>
           {hotspotsLoading && (
             <Loader2 className="w-3 h-3 text-[#2D4F3E] dark:text-[#7EB89B] animate-spin shrink-0" />
+          )}
+          {hotspotsLoading && (
+            <span className="text-[10px] text-stone-400 whitespace-nowrap">Finding nearby spots…</span>
+          )}
+          {hotspotsFailed && !hotspotsLoading && (
+            <button
+              type="button"
+              id="hotspots-retry-btn"
+              onClick={() => setHotspotRetryNonce((n) => n + 1)}
+              title="The free map server didn't answer. Try again."
+              className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-100 text-[10px] text-amber-800 dark:text-amber-300 whitespace-nowrap border border-amber-200 dark:border-amber-800 transition-colors cursor-pointer"
+            >
+              Couldn&apos;t load nearby spots · Retry
+            </button>
           )}
           {localHotspots && localHotspots.length === 0 && !hotspotsLoading && (
             <span className="text-[10px] text-stone-400 whitespace-nowrap">None found nearby</span>
