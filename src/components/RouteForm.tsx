@@ -318,10 +318,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
 
     let cancelled = false;
     const loc = { ...selectedLocation };
+    // Cancelled when the pin moves again or a route starts generating (frees the map server)
+    const abort = new AbortController();
     const timer = setTimeout(async () => {
       setHotspotsLoading(true);
       setHotspotsFailed(false);
-      const found = await fetchHotspotCandidates(loc);
+      const found = await fetchHotspotCandidates(loc, abort.signal);
       if (cancelled) return;
       setHotspotsLoading(false);
       if (found) {
@@ -335,6 +337,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      abort.abort();
       setHotspotsLoading(false);
     };
   }, [selectedLocation, isLoading, hotspotRetryNonce]);
