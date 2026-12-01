@@ -3211,7 +3211,9 @@ export async function generateRoadOutAndBackRoute(
 export function calculateWorkoutStats(
   distanceKm: number,
   elevationGainM: number,
-  activity: ActivityType
+  activity: ActivityType,
+  /** User's own pace (seconds per km). When set, duration = distance × pace (no hill adjustment). */
+  userPaceSecPerKm?: number
 ): { durationMinutes: number; calories: number } {
   let speedKmh = 10;
   let met = 9.8;
@@ -3239,8 +3241,10 @@ export function calculateWorkoutStats(
       break;
   }
 
-  const baseHours = distanceKm / speedKmh;
-  const hillMinutes = elevationGainM / 15;
+  const hasUserPace =
+    typeof userPaceSecPerKm === 'number' && Number.isFinite(userPaceSecPerKm) && userPaceSecPerKm > 0;
+  const baseHours = hasUserPace ? (distanceKm * userPaceSecPerKm!) / 3600 : distanceKm / speedKmh;
+  const hillMinutes = hasUserPace ? 0 : elevationGainM / 15;
   const totalMinutes = Math.round(baseHours * 60 + hillMinutes);
   const calories = Math.round(met * 70 * (totalMinutes / 60));
 
@@ -3266,6 +3270,8 @@ export async function generateFullRoute(params: {
   onStatus?: (message: string) => void;
   /** Internal: how many times a road-bike route was regenerated after the final tag check. */
   retryCount?: number;
+  /** Time & Pace mode: the user's pace in seconds per km (used for Est. Duration). */
+  userPaceSecPerKm?: number;
 }): Promise<GeneratedRoute> {
   const {
     startLocation,
@@ -3424,7 +3430,12 @@ export async function generateFullRoute(params: {
     }
   }
 
-  const workoutStats = calculateWorkoutStats(actualDistanceKm, eleData.gainM, activity);
+  const workoutStats = calculateWorkoutStats(
+    actualDistanceKm,
+    eleData.gainM,
+    activity,
+    params.userPaceSecPerKm
+  );
 
   const protectedCount = safeCrossings.filter((c) => c.type !== 'uncontrolled').length;
   const uncontrolledCount = safeCrossings.filter((c) => c.type === 'uncontrolled').length;
