@@ -196,27 +196,32 @@ describe('Ferries', () => {
   });
 });
 
-describe('Hotspot lookup resilience', () => {
+describe('Hotspot lookup resilience (Photon)', () => {
   beforeEach(() => {
     mocks.overpass = null;
   });
 
-  it('treats an Overpass server timeout ("remark") as a failure, retries smaller, never caches empty', async () => {
-    const queries: string[] = [];
-    mocks.overpass = (q) => {
-      queries.push(q);
-      return { elements: [], remark: 'runtime error: Query timed out in "query" at line 3 after 21 seconds.' };
-    };
+  it('returns null when Photon is unreachable (Retry chip), and does not cache the failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 502 })));
     expect(await fetchHotspotCandidates({ lat: 51.1, lng: 0.2 })).toBeNull();
-    expect(queries).toHaveLength(2); // 8 km, then 4 km
 
-    // Next time the server answers: results come through (the failure was not cached)
-    mocks.overpass = () => ({
-      elements: [
-        { type: 'way', id: 1, tags: { leisure: 'park', name: 'Big Park' }, bounds: { minlat: 51.09, minlon: 0.19, maxlat: 51.1, maxlon: 0.21 } },
-      ],
-    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        new Response(
+          JSON.stringify({
+            features: String(url).includes('q=park')
+              ? [{ geometry: { coordinates: [0.2, 51.095] }, properties: { osm_type: 'W', osm_id: 1, osm_key: 'leisure', osm_value: 'park', name: 'Big Park', extent: [0.19, 51.1, 0.21, 51.09] } }]
+              : [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
     const found = await fetchHotspotCandidates({ lat: 51.1, lng: 0.2 });
     expect(found?.map((h) => h.name)).toEqual(['Big Park']);
-  });
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }, 30000);
 });

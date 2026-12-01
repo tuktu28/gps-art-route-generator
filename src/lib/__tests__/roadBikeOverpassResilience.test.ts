@@ -99,14 +99,15 @@ describe('Road bike when the map-data (Overpass) servers are down', () => {
     expect(res!.hasUnpavedTrail).toBe(true);
   });
 
-  it('treats a long unnamed crawl as possible dirt only while the tag check is down', async () => {
+  it('ranks a long unnamed crawl down as "possible dirt" only while the tag check is down (no reject)', async () => {
     const body = osrmResponse([
       { name: '31st Street', distance: 900, speed: 4.0 },
       { name: '', distance: 400, speed: 1.7 },
     ]);
     stubOsrm(body);
     const down = await fetchRealRoadPath([pt(0, 0), pt(1300, 0)], 'road_bike', {});
-    expect(down!.hasUnpavedTrail).toBe(true);
+    expect(down!.hasUnpavedTrail).toBe(false);
+    expect(down!.suspectUnpaved).toBe(true);
 
     // Tag check works and says every way is asphalt: trust the tags, not the speed guess
     resetAuditBreakerForTests();
@@ -124,6 +125,7 @@ describe('Road bike when the map-data (Overpass) servers are down', () => {
     const up = await fetchRealRoadPath([pt(0, 0), pt(1300, 0)], 'road_bike', {});
     expect(up!.audit?.auditFailed).toBeFalsy();
     expect(up!.hasUnpavedTrail).toBe(false);
+    expect(up!.suspectUnpaved).toBe(false);
   });
 });
 

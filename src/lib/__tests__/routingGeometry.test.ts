@@ -123,9 +123,13 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     // failed mirror is still offered, so trail lookups can't silently stop for minutes.
     expect(getOrderedOverpassMirrors()).toHaveLength(OVERPASS_MIRRORS.length);
 
+    // Every mirror failed = outage: the next lookups return at once instead of waiting ~10 s each
     const callsAfterFirstFailure = fetchMock.mock.calls.length;
     const secondTry = await queryOverpassJson('[out:json];node(1);out;', { timeoutMs: 2000 });
     expect(secondTry).toBeNull();
+    expect(fetchMock.mock.calls.length).toBe(callsAfterFirstFailure);
+    // ...but an explicit retry still reaches the servers
+    await queryOverpassJson('[out:json];node(1);out;', { timeoutMs: 2000, force: true });
     expect(fetchMock.mock.calls.length).toBeGreaterThan(callsAfterFirstFailure);
   });
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildHotspotQuery, parseHotspotElements, rankHotspots } from '../hotspotService';
+import { buildPhotonHotspotUrl, HOTSPOT_PHOTON_SEARCHES, parseHotspotElements, photonFeaturesToElements, rankHotspots } from '../hotspotService';
 import { distanceFromTimeGoalKm, paceToSecPerKm, speedToSecPerKm } from '../paceGoal';
 import { calculateWorkoutStats } from '../routingEngine';
 
@@ -42,18 +42,26 @@ describe('Local hotspots', () => {
   const candidates = parseHotspotElements(elements, DENVER);
   const names = candidates.map((c) => c.name);
 
-  it('builds one radius query for parks, named trails and trailheads', () => {
-    const q = buildHotspotQuery(DENVER);
-    // Bounding box (fast) instead of a 10 km "around" search (timed out on big cities)
-    expect(q).toMatch(/\[bbox:39\.66\d+,-105\.08\d+,39\.81\d+,-104\.89\d+\]/);
-    expect(q).not.toContain('around:');
-    expect(q).toContain('"leisure"~"^(park|nature_reserve)$"');
-    expect(q).toContain('"highway"="trailhead"');
-    // Separate caps so trails can't crowd out the big parks (and vice versa)
-    expect(q).toContain('.areas out tags bb 500');
-    expect(q).toContain('.trails out tags bb 1200');
-    expect(q).toContain('[timeout:12]');
-    expect(q).toContain('.trailheads out body');
+  it('searches Photon (works when Overpass is down) inside the area, by tag', () => {
+    const url = buildPhotonHotspotUrl(DENVER, HOTSPOT_PHOTON_SEARCHES[0]);
+    expect(url).toContain('https://photon.komoot.io/api/?q=park');
+    expect(url).toContain('osm_tag=leisure%3Apark');
+    expect(url).toMatch(/bbox=-105\.08\d+,39\.66\d+,-104\.89\d+,39\.81\d+/);
+    expect(HOTSPOT_PHOTON_SEARCHES.map((x) => x.q)).toEqual(['park', 'trail', 'greenway', 'trailhead']);
+  });
+
+  it('turns Photon results (with extents) into parks and trail pieces; drops streets named "Trail"', () => {
+    const els = photonFeaturesToElements([
+      { geometry: { coordinates: [-104.966, 39.699] }, properties: { osm_type: 'W', osm_id: 1, osm_key: 'leisure', osm_value: 'park', name: 'Washington Park', extent: [-104.975, 39.707, -104.962, 39.692] } },
+      { geometry: { coordinates: [-104.98, 39.72] }, properties: { osm_type: 'W', osm_id: 2, osm_key: 'highway', osm_value: 'cycleway', name: 'Cherry Creek Trail', extent: [-104.99, 39.73, -104.97, 39.71] } },
+      { geometry: { coordinates: [-104.9, 39.7] }, properties: { osm_type: 'W', osm_id: 3, osm_key: 'highway', osm_value: 'residential', name: 'Mountain Trail Rd' } },
+      { geometry: { coordinates: [-105.05, 39.75] }, properties: { osm_type: 'N', osm_id: 4, osm_key: 'highway', osm_value: 'trailhead', name: 'Ridge Trailhead' } },
+    ]);
+    expect(els.map((e) => e.tags.name)).toEqual(['Washington Park', 'Cherry Creek Trail', 'Ridge Trailhead']);
+    expect(els[0].bounds.minlat).toBeCloseTo(39.692, 3);
+    expect(els[2].type).toBe('node');
+    const names = parseHotspotElements(els, DENVER).map((h) => h.name);
+    expect(names).toEqual(expect.arrayContaining(['Washington Park', 'Cherry Creek Trail', 'Ridge Trailhead']));
   });
 
   it('keeps real destinations, drops pocket parks, dog parks and short footpaths', () => {
