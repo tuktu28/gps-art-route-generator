@@ -83,6 +83,7 @@ export default function App() {
     targetDistanceKm: number;
     gpsArtText?: string;
     unit: DistanceUnit;
+    userPaceSecPerKm?: number;
   }) => {
     setIsLoading(true);
     setRouteError(null);
@@ -96,6 +97,7 @@ export default function App() {
         targetDistanceKm: params.targetDistanceKm,
         gpsArtText: params.gpsArtText,
         unit: params.unit,
+        userPaceSecPerKm: params.userPaceSecPerKm,
         onStatus: (msg) => setLoadingStatus(msg),
       });
 
@@ -306,6 +308,16 @@ export default function App() {
                 <div className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                   <span className="font-semibold">Regular Mapping Fallback</span>
+                </div>
+              )}
+
+              {currentRoute?.surfaceUnverified && (
+                <div
+                  title="The free map-data servers didn't answer, so road surfaces couldn't be checked. Routes with dirt in a road's name are still avoided."
+                  className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span className="font-semibold">Surface Not Verified</span>
                 </div>
               )}
 
