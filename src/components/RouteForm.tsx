@@ -970,7 +970,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
           <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <span>
-            <strong>Road &amp; Crossing Audit:</strong> Main road crossings prioritize verified traffic signals and all-way stops within a ±5% distance target, falling back to regular street routing with uncontrolled crossings marked when signals are unavailable.
+            <strong>Road &amp; Crossing Audit:</strong> Main road crossings prioritize verified traffic signals and all-way stops. Distance lands within ±0.1 mi on short routes, widening to ±5% at 10 mi and longer. Falls back to regular street routing with uncontrolled crossings marked when signals are unavailable.
           </span>
         </div>
       )}
