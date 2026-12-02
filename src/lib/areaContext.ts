@@ -23,6 +23,10 @@ type Pt = [number, number];
 export interface AreaContext {
   bbox: [number, number, number, number];
   busy: LineIndex;
+  /** Busy roads with NO bike lane / track (what road bikes should avoid). */
+  busyNoBikeLane: LineIndex;
+  /** Marked crosswalks without signals (shown blue; still unprotected for runs). */
+  marked: { lat: number; lng: number; name?: string }[];
   service: LineIndex;
   grade: LineIndex;
   signals: SafeCrossingNode[];
@@ -30,7 +34,7 @@ export interface AreaContext {
 
 export function buildAreaContextSql(center: { lat: number; lng: number }, radiusKm: number, limit = 40000): string {
   const env = postpassEnvelope(center, radiusKm);
-  const lineTags = `jsonb_build_object('highway',tags->>'highway','name',COALESCE(tags->>'name',tags->>'ref'),'lanes',tags->>'lanes','maxspeed',tags->>'maxspeed','bridge',tags->>'bridge','tunnel',tags->>'tunnel','service',tags->>'service')`;
+  const lineTags = `jsonb_build_object('highway',tags->>'highway','name',COALESCE(tags->>'name',tags->>'ref'),'lanes',tags->>'lanes','maxspeed',tags->>'maxspeed','bridge',tags->>'bridge','tunnel',tags->>'tunnel','service',tags->>'service','cycleway',tags->>'cycleway','cycleway:right',tags->>'cycleway:right','cycleway:left',tags->>'cycleway:left','cycleway:both',tags->>'cycleway:both')`;
   const simp = 'ST_SimplifyPreserveTopology(geom, 0.00002)';
   return `SELECT * FROM (
   SELECT 'busy' AS kind, osm_type, osm_id, ${lineTags} AS tags, ${simp} AS geom FROM postpass_line
@@ -46,9 +50,17 @@ export function buildAreaContextSql(center: { lat: number; lng: number }, radius
     AND ((tags ? 'bridge' AND tags->>'bridge' <> 'no') OR (tags ? 'tunnel' AND tags->>'tunnel' <> 'no'))
   UNION ALL
   SELECT 'signal' AS kind, osm_type, osm_id, jsonb_build_object('highway',tags->>'highway','crossing',tags->>'crossing','crossing:signals',tags->>'crossing:signals','traffic_signals',tags->>'traffic_signals','flashing_lights',tags->>'flashing_lights','stop',tags->>'stop','name',tags->>'name') AS tags, geom FROM postpass_point
-  WHERE geom && ${env} AND (tags->>'highway' IN ('traffic_signals','stop') OR tags->>'crossing' = 'traffic_signals' OR tags->>'crossing:signals' = 'yes')
+  WHERE geom && ${env} AND (tags->>'highway' IN ('traffic_signals','stop') OR tags->>'crossing' IN ('traffic_signals','marked','zebra','uncontrolled') OR tags->>'crossing:signals' = 'yes')
 ) AS c
 LIMIT ${limit}`;
+}
+
+/** A painted lane, a separated track, or a separately mapped bike path next to the road. */
+export function hasBikeLane(tags: Record<string, string> = {}): boolean {
+  const vals = [tags.cycleway, tags['cycleway:right'], tags['cycleway:left'], tags['cycleway:both']]
+    .filter(Boolean)
+    .map((v) => String(v).toLowerCase());
+  return vals.some((v) => /^(lane|track|separate|buffered_lane|opposite_lane|opposite_track)$/.test(v));
 }
 
 const clean = (tags: Record<string, any> = {}): Record<string, string> => {
@@ -62,6 +74,7 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
   const service: any[] = [];
   const grade: any[] = [];
   const signals: SafeCrossingNode[] = [];
+  const marked: { lat: number; lng: number; name?: string }[] = [];
   for (const raw of elements) {
     const el = { ...raw, tags: clean(raw.tags) };
     if (el.kind === 'busy' && isBusyRoadForCrossing(el.tags)) busy.push(el);
@@ -72,11 +85,14 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
       const allWayStop = t.highway === 'stop' && (t.stop === 'all' || t.direction === 'all');
       if (isTrueTrafficSignal(t)) signals.push({ lat: el.lat, lng: el.lon, type: 'traffic_signals', name: t.name });
       else if (allWayStop) signals.push({ lat: el.lat, lng: el.lon, type: 'stop', name: t.name });
+      else if (/^(marked|zebra|uncontrolled)$/.test(String(t.crossing || ''))) marked.push({ lat: el.lat, lng: el.lon, name: t.name });
     }
   }
   return {
     bbox,
     busy: buildLineIndex(busy, bbox),
+    busyNoBikeLane: buildLineIndex(busy.filter((el) => !hasBikeLane(el.tags)), bbox),
+    marked,
     service: buildLineIndex(service, bbox),
     grade: buildLineIndex(grade, bbox),
     signals,
@@ -165,9 +181,13 @@ export function detectCrossingsGeometric(ctx: AreaContext, coords: Pt[], withinK
         }
       }
       const roadName = t.name || 'Main Road';
+      // No signal: a marked crosswalk within 15 m is shown as such (still unprotected for runs)
+      const mark = prot ? null : ctx.marked.find((m) => distM(X, [m.lat, m.lng]) <= 15) || null;
       out.push(
         prot
           ? { lat: prot.lat, lng: prot.lng, type: prot.type, name: prot.name || `${roadName} Protected Crossing`, roadName }
+          : mark
+          ? { lat: mark.lat, lng: mark.lng, type: 'marked_crossing', name: `${roadName} Marked Crosswalk`, roadName }
           : { lat: X[0], lng: X[1], type: 'uncontrolled', name: `${roadName} Uncontrolled Crossing`, roadName }
       );
     }
@@ -180,9 +200,13 @@ export function parkingLotMetres(ctx: AreaContext, coords: Pt[], withinKm?: numb
   return alongRoute(ctx.service, coords, { maxDistM: 8, maxAngleDeg: 35, minRunM: 30, withinKm }).totalM;
 }
 
-/** Metres of the route running along a busy road (on it, or on its sidewalk ~10–15 m away). */
-export function busyRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number): number {
-  return alongRoute(ctx.busy, coords, { maxDistM: 16, maxAngleDeg: 20, minRunM: 100, withinKm }).totalM;
+/**
+ * Metres of the route running along a busy road (on it, or on its sidewalk ~10–15 m away).
+ * excludeBikeLanes: road bikes don't mind busy roads that have a bike lane / track.
+ */
+export function busyRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number, excludeBikeLanes = false): number {
+  const index = excludeBikeLanes ? ctx.busyNoBikeLane : ctx.busy;
+  return alongRoute(index, coords, { maxDistM: 16, maxAngleDeg: 20, minRunM: 100, withinKm }).totalM;
 }
 
 // ---------------------------------------------------------------------------
