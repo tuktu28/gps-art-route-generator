@@ -298,9 +298,19 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
           .map((pair) => pair.split(',').map(Number) as [number, number]);
         // Build a synthetic closed loop following the requested waypoints so geometry reflects waypoint bearing & profile
         const profileBias = url.includes('routed-foot') ? 0.0004 : 0;
-        const pts = coords.map(([lng, lat], idx) =>
+        const corners = coords.map(([lng, lat], idx) =>
           idx === 0 || idx === coords.length - 1 ? [lng, lat] : [lng + profileBias, lat + profileBias]
         );
+        // Real routes are densely sampled lines, not just the turn points
+        const pts: number[][] = [corners[0]];
+        for (let i = 1; i < corners.length; i++) {
+          for (let k = 1; k <= 10; k++) {
+            pts.push([
+              corners[i - 1][0] + ((corners[i][0] - corners[i - 1][0]) * k) / 10,
+              corners[i - 1][1] + ((corners[i][1] - corners[i - 1][1]) * k) / 10,
+            ]);
+          }
+        }
         return new Response(
           JSON.stringify({
             code: 'Ok',
