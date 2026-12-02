@@ -99,7 +99,7 @@ export function postpassToOverpassElements(fc: { features: any[] } | null): any[
     const g = f?.geometry;
     if (!g || !Number.isFinite(id)) continue;
     if (g.type === 'Point' && Array.isArray(g.coordinates)) {
-      out.push({ type: 'node', id, lat: g.coordinates[1], lon: g.coordinates[0], tags });
+      out.push({ type: 'node', id, lat: g.coordinates[1], lon: g.coordinates[0], tags, kind: p.kind });
       continue;
     }
     const parts: number[][][] =
@@ -111,6 +111,7 @@ export function postpassToOverpassElements(fc: { features: any[] } | null): any[
         // keep ids unique per part (relations / split ways)
         id: k === 0 ? id : -(id * 100 + k),
         tags,
+        kind: p.kind,
         geometry: line.map(([lon, lat]) => ({ lat, lon })),
       });
     });
@@ -175,5 +176,41 @@ WHERE geom && ${env} AND tags ? 'highway' AND (
   OR (tags ? 'tracktype' AND tags->>'tracktype' <> 'grade1')
   OR tags->>'smoothness' IN ('bad','very_bad','horrible','very_horrible','impassable')
 )
+LIMIT ${limit}`;
+}
+
+const GREENWAY_NAME_RE_SQL = 'greenbelt|greenway|riverwalk|river path|esplanade|bikeway|bike path|multi-use|pathway|canal|rail trail';
+
+/**
+ * Run / Road Bike: greenways, greenbelts, paved multi-use paths (and, for road bike, streets with
+ * bike lanes). Named greenways come first, then nearest — so a big greenbelt 2–3 km away is
+ * never cut off by short park paths next to the pin.
+ */
+export function buildPostpassGreenwaySql(
+  center: { lat: number; lng: number },
+  radiusKm: number,
+  activity: 'run' | 'road_bike',
+  limit = 1500
+): string {
+  const env = postpassEnvelope(center, radiusKm);
+  const pt = `ST_SetSRID(ST_MakePoint(${center.lng.toFixed(6)},${center.lat.toFixed(6)}),4326)`;
+  const notSidewalk = `COALESCE(tags->>'footway','') NOT IN ('sidewalk','crossing','traffic_island','access_aisle')
+      AND COALESCE(tags->>'access','') NOT IN ('private','no')`;
+  const filter =
+    activity === 'run'
+      ? `((tags->>'highway' IN ('cycleway','path','footway','pedestrian') AND ${notSidewalk} AND COALESCE(tags->>'foot','') <> 'no')
+      OR (tags->>'name' ~* '${GREENWAY_NAME_RE_SQL}' AND tags ? 'highway' AND COALESCE(tags->>'foot','') <> 'no'))`
+      : `((tags->>'highway' = 'cycleway' AND COALESCE(tags->>'surface','') NOT IN (${UNPAVED_SURFACES}))
+      OR (tags->>'highway' IN ('path','footway') AND tags->>'bicycle' IN ('yes','designated') AND tags->>'surface' IN (${PAVED_SURFACES}) AND ${notSidewalk})
+      OR (tags->>'name' ~* '${GREENWAY_NAME_RE_SQL}' AND tags ? 'highway' AND tags->>'surface' IN (${PAVED_SURFACES}))
+      OR (tags->>'highway' IN ('residential','unclassified','tertiary','secondary')
+          AND (tags->>'cycleway' IN ('lane','track') OR tags->>'cycleway:right' IN ('lane','track') OR tags->>'cycleway:both' IN ('lane','track'))))`;
+  return `SELECT * FROM (
+  SELECT osm_type, osm_id, tags, ST_SimplifyPreserveTopology(geom, 0.00002) AS geom,
+    (COALESCE(tags->>'name','') ~* '${GREENWAY_NAME_RE_SQL}') AS named
+  FROM postpass_line
+  WHERE geom && ${env} AND ${filter}
+) AS g
+ORDER BY g.named DESC, ST_Distance(g.geom, ${pt})
 LIMIT ${limit}`;
 }
