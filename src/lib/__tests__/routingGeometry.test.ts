@@ -168,7 +168,11 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
       'run',
       []
     );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // ONE Overpass request (corridors + crossings together) and, for runs, ONE Postpass
+    // greenway request in parallel
+    const urls = fetchMock.mock.calls.map((c: any[]) => String(c[0]));
+    expect(urls.filter((u) => u.includes('interpreter') && !u.includes('postpass'))).toHaveLength(1);
+    expect(urls.filter((u) => u.includes('postpass.geofabrik.de'))).toHaveLength(1);
     expect(ctx.corridors).toHaveLength(1);
     expect(ctx.corridors[0].type).toBe('greenway');
     expect(ctx.safeCrossingNodes).toHaveLength(1);
