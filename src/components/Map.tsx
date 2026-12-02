@@ -38,6 +38,8 @@ export function getRouteGradientColor(t: number): string {
 
 interface MapProps {
   route: GeneratedRoute | null;
+  /** Distance markers every mile ('mi') or kilometre ('km'). */
+  unit?: 'mi' | 'km';
   hoveredElevationPoint: ElevationPoint | null;
   onMapClick?: (latLng: LatLng) => void;
   selectedLocation: LatLng;
@@ -147,6 +149,7 @@ export const Map: React.FC<MapProps> = ({
   onMapClick,
   selectedLocation,
   isDarkMode = false,
+  unit = 'mi',
 }) => {
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -436,6 +439,40 @@ export const Map: React.FC<MapProps> = ({
       directionalMarkersRef.current.push(arrowMarker);
     });
 
+    // 4. Distance markers: every mile (or km), numbered, on top of the route line
+    const markerStepM = unit === 'km' ? 1000 : 1609.344;
+    for (let n = 1; n * markerStepM < totalRouteMeters - markerStepM * 0.1; n++) {
+      const targetM = n * markerStepM;
+      let segIndex = 0;
+      while (segIndex < cumulativeDistances.length - 1 && cumulativeDistances[segIndex + 1] < targetM) {
+        segIndex++;
+      }
+      const p1 = coords[segIndex];
+      const p2 = coords[Math.min(segIndex + 1, coords.length - 1)];
+      const segLen = cumulativeDistances[Math.min(segIndex + 1, cumulativeDistances.length - 1)] - cumulativeDistances[segIndex];
+      const f = segLen > 0 ? (targetM - cumulativeDistances[segIndex]) / segLen : 0;
+      const at: [number, number] = [p1[0] + f * (p2[0] - p1[0]), p1[1] + f * (p2[1] - p1[1])];
+      const markerIcon = L.divIcon({
+        className: 'route-distance-marker',
+        html: `
+          <div class="pointer-events-none flex items-center justify-center">
+            <div class="min-w-[22px] h-[18px] px-1 rounded-md bg-white dark:bg-stone-900 border-2 border-[#2D4F3E] dark:border-[#7EB89B] shadow-md flex items-center justify-center text-[10px] font-extrabold font-mono text-[#2D4F3E] dark:text-[#7EB89B]">
+              ${n}
+            </div>
+          </div>
+        `,
+        iconSize: [26, 18],
+        iconAnchor: [13, 9],
+      });
+      const distMarker = L.marker(at, {
+        icon: markerIcon,
+        interactive: false,
+        zIndexOffset: 500,
+        title: `${n} ${unit === 'km' ? 'km' : 'mi'}`,
+      }).addTo(map);
+      directionalMarkersRef.current.push(distMarker);
+    }
+
     // Start Marker on the route line
     const startCoord = route.coordinates[0];
     const startIcon = L.divIcon({
@@ -593,7 +630,7 @@ export const Map: React.FC<MapProps> = ({
     // Smoothly fit map bounds
     const bounds = L.latLngBounds(route.coordinates);
     map.fitBounds(bounds, { padding: [40, 40], maxZoom: 16 });
-  }, [route]);
+  }, [route, unit]);
 
   // Synchronized Elevation Hover Pin
   useEffect(() => {
