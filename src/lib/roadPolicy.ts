@@ -83,6 +83,36 @@ export function isMaxSpeedOver30Mph(maxspeedRaw?: string): boolean | null {
   return val > 48;
 }
 
+/** Posted speed in mph (null when untagged / unknown). Bare numbers are km/h (OSM default). */
+export function maxSpeedMph(maxspeedRaw?: string): number | null {
+  if (!maxspeedRaw) return null;
+  const s = maxspeedRaw.trim().toLowerCase();
+  const m = s.match(/^(\d+(?:\.\d+)?)/);
+  if (!m) return s === 'none' ? 99 : null;
+  const v = parseFloat(m[1]);
+  if (!Number.isFinite(v)) return null;
+  return s.includes('mph') ? v : v / 1.60934;
+}
+
+/**
+ * True only for a real, cycling traffic light (stop-and-go for the road being crossed).
+ * School-zone / warning flashers, emergency signals (fire stations), ramp meters, lane-control
+ * and level-crossing signals do NOT stop traffic for pedestrians, so they are not protection.
+ */
+export function isTrueTrafficSignal(tags: Record<string, string> | undefined): boolean {
+  if (!tags) return false;
+  const isSignal =
+    tags.highway === 'traffic_signals' || tags.crossing === 'traffic_signals' || tags['crossing:signals'] === 'yes';
+  if (!isSignal) return false;
+  const kind = String(tags.traffic_signals || '').toLowerCase();
+  if (/blinker|flash|emergency|ramp_meter|lane_control|level_crossing|school|beacon|warning|preemption/.test(kind)) {
+    return false;
+  }
+  if (String(tags.flashing_lights || '').toLowerCase() === 'yes' && tags.crossing !== 'traffic_signals') return false;
+  if (String(tags['traffic_signals:operation'] || tags.operational_status || '').match(/flash|off|disused/i)) return false;
+  return true;
+}
+
 /**
  * Classifies an OSM way using its real tags (C-5), never guessing from street names.
  */
@@ -207,9 +237,10 @@ export function isBusyRoadForCrossing(tags: Record<string, string> = {}): boolea
     return true;
   }
   if (!/^(residential|unclassified|road)$/.test(hwy)) return false;
-  if (isMaxSpeedOver30Mph(tags.maxspeed) === true) return true;
+  const mph = maxSpeedMph(tags.maxspeed);
+  if (mph !== null && mph >= 30) return true; // 30 mph+ streets
   const lanes = parseInt(tags.lanes || '', 10);
-  return Number.isFinite(lanes) && lanes >= 4;
+  return Number.isFinite(lanes) && lanes >= 3; // 3+ lanes (e.g. 2 + turn lane)
 }
 
 /** Signal / all-way-stop type from a node's own OSM tags, or null when it isn't protected. */
@@ -217,11 +248,7 @@ export function protectedCrossingTypeFromTags(
   tags: Record<string, string> | undefined
 ): 'traffic_signals' | 'stop' | null {
   if (!tags) return null;
-  if (
-    tags.highway === 'traffic_signals' ||
-    tags.crossing === 'traffic_signals' ||
-    tags['crossing:signals'] === 'yes'
-  ) {
+  if (isTrueTrafficSignal(tags)) {
     return 'traffic_signals';
   }
   if (tags.highway === 'stop' && (tags.stop === 'all' || tags.direction === 'all' || tags.all_way === 'yes')) {

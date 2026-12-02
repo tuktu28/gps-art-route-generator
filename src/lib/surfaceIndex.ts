@@ -11,10 +11,11 @@ import { buildPostpassUnpavedSql, postpassToOverpassElements, queryPostpass } fr
  */
 
 type Pt = [number, number];
-interface Seg {
+export interface Seg {
   a: Pt;
   b: Pt;
   name?: string;
+  tags?: Record<string, string>;
 }
 
 export interface UnpavedIndex {
@@ -23,8 +24,10 @@ export interface UnpavedIndex {
   segCount: number;
 }
 
-const CELL_DEG = 0.002; // ~200 m
-const cellKey = (lat: number, lng: number) => `${Math.floor(lat / CELL_DEG)}:${Math.floor(lng / CELL_DEG)}`;
+export const CELL_DEG = 0.002; // ~200 m
+
+/** Generic line index (same structure for unpaved paths, busy roads, parking aisles, …). */
+export type LineIndex = UnpavedIndex;
 
 export function buildUnpavedIndex(elements: any[], bbox: [number, number, number, number]): UnpavedIndex {
   const cells = new Map<string, Seg[]>();
@@ -35,7 +38,7 @@ export function buildUnpavedIndex(elements: any[], bbox: [number, number, number
       .filter((g: any) => Number.isFinite(g?.lat) && Number.isFinite(g?.lon))
       .map((g: any) => [g.lat, g.lon] as Pt);
     for (let i = 1; i < pts.length; i++) {
-      const seg: Seg = { a: pts[i - 1], b: pts[i], name: el.tags?.name };
+      const seg: Seg = { a: pts[i - 1], b: pts[i], name: el.tags?.name, tags: el.tags };
       segCount++;
       const la0 = Math.floor(Math.min(seg.a[0], seg.b[0]) / CELL_DEG);
       const la1 = Math.floor(Math.max(seg.a[0], seg.b[0]) / CELL_DEG);
@@ -54,13 +57,13 @@ export function buildUnpavedIndex(elements: any[], bbox: [number, number, number
   return { bbox, cells, segCount };
 }
 
-function toXY(origin: Pt, p: Pt): [number, number] {
+export function toXY(origin: Pt, p: Pt): [number, number] {
   const kx = 111320 * Math.cos((origin[0] * Math.PI) / 180);
   return [(p[1] - origin[1]) * kx, (p[0] - origin[0]) * 111320];
 }
 
 /** Distance (m) from p to segment, and the segment's unit direction (local metres). */
-function segDistance(p: Pt, s: Seg): { d: number; dir: [number, number] } {
+export function segDistance(p: Pt, s: Seg): { d: number; dir: [number, number] } {
   const [bx, by] = toXY(s.a, s.b);
   const [px, py] = toXY(s.a, p);
   const len2 = bx * bx + by * by;
@@ -76,6 +79,8 @@ export interface UnpavedMatch {
   points: Pt[];
   names: string[];
   longestRunM: number;
+  /** Total metres of qualifying runs (each >= minRunM). */
+  totalM: number;
 }
 
 export function findUnpavedAlongRoute(
@@ -92,6 +97,7 @@ export function findUnpavedAlongRoute(
   const points: Pt[] = [];
   const names = new Set<string>();
   let longest = 0;
+  let totalM = 0;
   let run = 0;
   let runStart: Pt | null = null;
   let runName: string | undefined;
@@ -99,6 +105,7 @@ export function findUnpavedAlongRoute(
 
   const close = (end: Pt) => {
     if (run >= minRun && runStart) {
+      totalM += run;
       points.push([(runStart[0] + end[0]) / 2, (runStart[1] + end[1]) / 2]);
       if (runName) names.add(runName);
     }
@@ -148,7 +155,7 @@ export function findUnpavedAlongRoute(
     }
   }
   if (run > 0) close(coords[coords.length - 1]);
-  return { found: points.length > 0, points, names: [...names], longestRunM: longest };
+  return { found: points.length > 0, points, names: [...names], longestRunM: longest, totalM };
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +204,21 @@ export async function ensureUnpavedIndex(
 }
 
 /** A loaded index that covers every point of the route (or null: surfaces unknown here). */
+/** Segments whose grid cells touch the box around a and b (expanded by one cell). */
+export function segmentsNear(index: LineIndex, a: Pt, b: Pt): Seg[] {
+  const out = new Set<Seg>();
+  const la0 = Math.floor(Math.min(a[0], b[0]) / CELL_DEG) - 1;
+  const la1 = Math.floor(Math.max(a[0], b[0]) / CELL_DEG) + 1;
+  const ln0 = Math.floor(Math.min(a[1], b[1]) / CELL_DEG) - 1;
+  const ln1 = Math.floor(Math.max(a[1], b[1]) / CELL_DEG) + 1;
+  for (let x = la0; x <= la1; x++) {
+    for (let y = ln0; y <= ln1; y++) {
+      for (const sg of index.cells.get(`${x}:${y}`) || []) out.add(sg);
+    }
+  }
+  return [...out];
+}
+
 export function getUnpavedIndexFor(coords: Pt[]): UnpavedIndex | null {
   if (coords.length === 0) return null;
   for (const { index } of loaded) {
