@@ -167,7 +167,9 @@ const PAVED_SURFACES =
  */
 export function buildPostpassUnpavedSql(center: { lat: number; lng: number }, radiusKm: number, limit = 12000): string {
   const env = postpassEnvelope(center, radiusKm);
-  return `SELECT osm_type, osm_id, jsonb_build_object('highway', tags->>'highway', 'surface', tags->>'surface', 'name', tags->>'name') AS tags,
+  return `SELECT osm_type, osm_id, jsonb_build_object('highway', tags->>'highway', 'surface', tags->>'surface', 'name', tags->>'name',
+    'bicycle', tags->>'bicycle', 'tracktype', tags->>'tracktype', 'smoothness', tags->>'smoothness',
+    'mtb:scale', tags->>'mtb:scale', 'sac_scale', tags->>'sac_scale') AS tags,
   ST_SimplifyPreserveTopology(geom, 0.00002) AS geom
 FROM postpass_line
 WHERE geom && ${env} AND tags ? 'highway' AND (
@@ -201,8 +203,10 @@ export function buildPostpassGreenwaySql(
       ? `((tags->>'highway' IN ('cycleway','path','footway','pedestrian') AND ${notSidewalk} AND COALESCE(tags->>'foot','') <> 'no')
       OR (tags->>'name' ~* '${GREENWAY_NAME_RE_SQL}' AND tags ? 'highway' AND COALESCE(tags->>'foot','') <> 'no'))`
       : `((tags->>'highway' = 'cycleway' AND COALESCE(tags->>'surface','') NOT IN (${UNPAVED_SURFACES}))
-      OR (tags->>'highway' IN ('path','footway') AND tags->>'bicycle' IN ('yes','designated') AND tags->>'surface' IN (${PAVED_SURFACES}) AND ${notSidewalk})
-      OR (tags->>'name' ~* '${GREENWAY_NAME_RE_SQL}' AND tags ? 'highway' AND tags->>'surface' IN (${PAVED_SURFACES}))
+      OR (tags->>'highway' IN ('path','footway') AND tags->>'bicycle' IN ('yes','designated')
+          AND COALESCE(tags->>'surface','asphalt') IN (${PAVED_SURFACES}) AND NOT tags ? 'mtb:scale' AND ${notSidewalk})
+      OR (tags->>'name' ~* '${GREENWAY_NAME_RE_SQL}' AND tags ? 'highway'
+          AND COALESCE(tags->>'surface','asphalt') IN (${PAVED_SURFACES}) AND NOT tags ? 'mtb:scale')
       OR (tags->>'highway' IN ('residential','unclassified','tertiary','secondary')
           AND (tags->>'cycleway' IN ('lane','track') OR tags->>'cycleway:right' IN ('lane','track') OR tags->>'cycleway:both' IN ('lane','track'))))`;
   return `SELECT * FROM (
