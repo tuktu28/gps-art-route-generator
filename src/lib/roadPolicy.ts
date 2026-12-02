@@ -113,6 +113,31 @@ export function isTrueTrafficSignal(tags: Record<string, string> | undefined): b
   return true;
 }
 
+const UNPAVED_SURFACE_RE =
+  /^(unpaved|dirt|dirt\/sand|gravel|fine_gravel|crushed_limestone|limestone|compacted|ground|earth|soil|clay|sand|mud|grass|turf|wood|woodchip|woodchips|bark|ash|cinders|pebblestone|cobblestone|rock|rocks)$/;
+
+/**
+ * A path / footway that is very likely a PAVED bike path even though nobody tagged its surface:
+ * the US multi-use-path pattern (`highway=path` + `bicycle=designated`), or a named greenbelt /
+ * greenway / bikeway — with nothing suggesting dirt (no unpaved surface, no MTB / hiking scale,
+ * no track grade, no "trail / dirt / gravel" in the name). E.g. the Boise River Greenbelt.
+ */
+export function isLikelyPavedBikePath(tags: Record<string, string> = {}): boolean {
+  const hwy = (tags.highway || '').toLowerCase();
+  if (!/^(path|footway|cycleway)$/.test(hwy)) return false;
+  const surface = (tags.surface || '').toLowerCase();
+  if (surface && UNPAVED_SURFACE_RE.test(surface)) return false;
+  if (tags['mtb:scale'] || tags['mtb:scale:uphill'] || tags.sac_scale || tags.tracktype) return false;
+  const name = (tags.name || '').toLowerCase();
+  if (/\b(trail|singletrack|dirt|gravel|ridge|gulch|canyon)\b/.test(name)) return false;
+  if (/^(bad|very_bad|horrible|very_horrible|impassable)$/.test((tags.smoothness || '').toLowerCase())) return false;
+  if (hwy === 'cycleway') return true;
+  return (
+    tags.bicycle === 'designated' ||
+    /\b(greenbelt|greenway|bikeway|bike path|multi-use|multiuse|pathway|river walk|riverwalk)\b/.test(name)
+  );
+}
+
 /**
  * Classifies an OSM way using its real tags (C-5), never guessing from street names.
  */
@@ -164,8 +189,8 @@ export function classifyOsmWayTags(tags: Record<string, string> = {}): WayPolicy
     isUnpavedServiceRoad ||
     isUnpavedNamedCycleway ||
     (/^(track|bridleway|road|steps)$/.test(hwy) && !explicitPaved) ||
-    (hwy === 'path' && !explicitPaved) ||
-    (hwy === 'footway' && !explicitPaved) ||
+    (hwy === 'path' && !explicitPaved && !isLikelyPavedBikePath(tags)) ||
+    (hwy === 'footway' && !explicitPaved && !isLikelyPavedBikePath(tags)) ||
     /^grade[2-5]$/.test(tracktype) ||
     (tracktype === 'grade1' && !explicitPaved);
 

@@ -219,7 +219,7 @@ export function resetAreaContextForTests(): void {
 }
 
 export async function ensureAreaContext(center: { lat: number; lng: number }, radiusKm: number): Promise<AreaContext | null> {
-  const r = Math.min(15, Math.max(1, radiusKm));
+  const r = Math.min(20, Math.max(1, radiusKm));
   const key = `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}_${Math.round(r * 2)}`;
   const hit = loaded.find((l) => l.key === key);
   if (hit) return hit.ctx;
@@ -264,9 +264,13 @@ export function getAreaContextFor(coords: Pt[], withinKm?: number): AreaContext 
     }
     pts = coords.slice(0, end);
   }
+  // Long routes can run past the downloaded area: use it for the part it covers (it used to be
+  // skipped entirely, so 20 mi rides got no crossing / busy-road checks at all)
   for (const { ctx } of loaded) {
     const [a, b, c, d] = ctx.bbox;
-    if (pts.every(([lat, lng]) => lat >= a && lat <= c && lng >= b && lng <= d)) return ctx;
+    const inside = (p: Pt) => p[0] >= a && p[0] <= c && p[1] >= b && p[1] <= d;
+    if (!inside(pts[0])) continue;
+    if (pts.filter(inside).length / pts.length >= 0.5) return ctx;
   }
   return null;
 }

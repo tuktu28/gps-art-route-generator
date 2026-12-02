@@ -15,7 +15,7 @@ import {
   postpassToOverpassElements,
   queryPostpass,
 } from './net/postpass';
-import { ensureUnpavedIndex, findUnpavedAlongRoute, getUnpavedIndexFor } from './surfaceIndex';
+import { ensureUnpavedIndex, findUnpavedAlongRoute, getUnpavedIndexFor, unpavedIndexCoverage } from './surfaceIndex';
 import {
   busyRoadMetres,
   detectCrossingsGeometric,
@@ -982,6 +982,8 @@ export function roadBikeStepUnpavedSignal(step: any, activity: ActivityType): 's
   const name = String(step.name || '').trim();
   const hasLabel = !!name || !!step.ref;
   if (name && DIRT_NAME_RE.test(name)) return 'strong';
+  // Numbered trail systems ("#13 Cobb", "#11 West Highland Valley") are dirt
+  if (/^#\s?\d+/.test(name)) return 'strong';
 
   const mType = String(step.maneuver?.type || '');
   if (mType === 'roundabout' || mType === 'rotary' || mType === 'exit roundabout' || mType === 'arrive') {
@@ -1239,6 +1241,8 @@ export interface RealRoadPathResult {
   parkingM?: number;
   /** Run / road bike: share (0–1) of the checked part running along a busy road. */
   busyRoadShare?: number;
+  /** Road bike: metres on untagged paths that might be unpaved (ranked down, never rejected). */
+  softUnpavedM?: number;
   routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
@@ -1623,7 +1627,13 @@ export async function fetchRealRoadPath(
       }
 
       const chosenIndex = indexCheck(chosen);
-      const surfaceVerified = !audit.auditFailed || chosenIndex !== null;
+      const surfaceVerified =
+        !audit.auditFailed ||
+        (chosenIndex !== null && unpavedIndexCoverage(chosen.cleanCoords, auditWithinKm) >= 0.95);
+      const softIdx = isRoadBikeHere ? getUnpavedIndexFor(chosen.cleanCoords)?.soft : undefined;
+      const softUnpavedM = softIdx
+        ? findUnpavedAlongRoute(softIdx, chosen.cleanCoords, { withinKm: auditWithinKm }).totalM
+        : undefined;
 
       // Street-safety context (Postpass): crossings when Overpass is down, parking lots, busy roads
       let crossings = audit.crossings;
@@ -1652,6 +1662,7 @@ export async function fetchRealRoadPath(
         crossingsVerified,
         parkingM,
         busyRoadShare,
+        softUnpavedM,
         hasProhibitedRamps: chosen.hasProhibitedRamps || audit.hasProhibitedRamps,
         hasAirportProximity: chosen.hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
@@ -2517,6 +2528,8 @@ export interface RouteCandidate {
   busyRoadShare: number;
   /** Run / road bike: share of the route on greenways / paved paths (0–1). */
   greenShare: number;
+  /** Road bike: metres on untagged paths that might be unpaved. */
+  softUnpavedM: number;
   /** Waypoints this candidate was routed through (used to re-route via protected crossings). */
   waypoints?: [number, number][];
 }
@@ -2573,6 +2586,7 @@ export function buildRouteCandidate(
     suspectUnpaved: isRoadCyclingActivity(activity) && !!res.suspectUnpaved,
     parkingM: res.parkingM ?? 0,
     busyRoadShare: res.busyRoadShare ?? 0,
+    softUnpavedM: res.softUnpavedM ?? 0,
     greenShare: greenSegments && greenSegments.length > 0 ? estimateTrailShareFromSegments(coords, greenSegments) : 0,
     unprotectedCrossings:
       res.crossingsVerified ?? (res.audit && !res.audit.auditFailed)
@@ -2610,7 +2624,8 @@ export function scoreRouteCandidate(
     score += (1 - c.greenShare) * 0.5; // greenways / greenbelts preferred
   } else if (isRoadCyclingActivity(activity)) {
     score += c.busyRoadShare * 0.9; // busy streets with no bike lane
-    score += (1 - c.greenShare) * 0.3;
+    score += (1 - c.greenShare) * 0.45; // greenbelts, bike paths & bike-lane roads
+    score += (c.softUnpavedM / 1000) * 0.5; // untagged paths that might be unpaved
   }
   return score;
 }
@@ -2656,7 +2671,7 @@ export function isCandidateGoodEnough(
   if (isTrailActivityType(activity) && c.trailShare < 0.5) return false;
   if (activity === 'run' && c.unprotectedCrossings > 0) return false;
   if (activity === 'run' && (c.parkingM >= 30 || c.busyRoadShare > 0.3)) return false;
-  if (isRoadCyclingActivity(activity) && c.busyRoadShare > 0.2) return false;
+  if (isRoadCyclingActivity(activity) && (c.busyRoadShare > 0.2 || c.softUnpavedM > 300)) return false;
   if (c.suspectUnpaved) return false; // keep looking for a cleaner road-bike loop
   return true;
 }
@@ -3447,7 +3462,7 @@ export async function generateRoadOutAndBackRoute(
         skipOverpassAudit: skipAudit,
         auditWithinKm: halfTargetKm,
       });
-      if (!outResult || outResult.coordinates.length <= 2) continue;
+      if (!outResult || outResult.coordinates.length < 2) continue;
       const leg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
       if (calculateTotalDistanceKm(leg) < halfTargetKm * 0.5) continue;
       recordCandidate([...leg, ...[...leg].reverse().slice(1)], outResult);
@@ -3499,7 +3514,7 @@ export async function generateRoadOutAndBackRoute(
           );
           if (
             viaRes &&
-            viaRes.coordinates.length > 2 &&
+            viaRes.coordinates.length >= 2 &&
             !viaRes.hasProhibitedRamps &&
             viaRes.crossingsVerified &&
             viaRes.safeCrossings.filter(isUnprotectedCrossing).length < unprotected.length
@@ -3508,7 +3523,7 @@ export async function generateRoadOutAndBackRoute(
           }
         }
       }
-      if (outResult && outResult.coordinates.length > 2) {
+      if (outResult && outResult.coordinates.length >= 2) {
         const leg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
         const legDistKm = calculateTotalDistanceKm(leg);
         if (legDistKm >= halfTargetKm * 0.85) {
@@ -3567,15 +3582,13 @@ export async function generateRoadOutAndBackRoute(
           ) {
             continue;
           }
-          // Hike/MTB: aim at the point ON the trail near the probe (not the trail end near start)
-          const near = isTrailActivity
-            ? nearestCorridorPoint(n, [probeLat, probeLng])
-            : {
-                pt: [n.lat, n.lng] as [number, number],
-                distM: calculateDistanceMeters([probeLat, probeLng], [n.lat, n.lng]),
-              };
+          // Aim at the point ON the corridor near the probe. (Run / road bike used the corridor's
+          // point nearest the START, so a 10 mi leg got aimed ~3 mi out and every leg came up short.)
+          const near = nearestCorridorPoint(n, [probeLat, probeLng]);
           const d = near.distM;
           if (d >= probeStraightKm * 1000 * 0.65) continue;
+          // ...and never snap the turnaround back toward the start
+          if (calculateDistanceMeters([start.lat, start.lng], near.pt) < probeStraightKm * 1000 * 0.6) continue;
           const weight =
             activity === 'mountain_bike'
               ? n.type === 'mtb_trail'
@@ -3664,7 +3677,7 @@ export async function generateRoadOutAndBackRoute(
               auditWithinKm: halfTargetKm,
             }
           );
-          if (pavedRes && pavedRes.coordinates.length > 2 && !pavedRes.hasUnpavedTrail) {
+          if (pavedRes && pavedRes.coordinates.length >= 2 && !pavedRes.hasUnpavedTrail) {
             outResult = pavedRes;
           }
         }
@@ -3701,7 +3714,7 @@ export async function generateRoadOutAndBackRoute(
           });
           if (
             viaRes &&
-            viaRes.coordinates.length > 2 &&
+            viaRes.coordinates.length >= 2 &&
             !viaRes.hasProhibitedRamps &&
             viaRes.crossingsVerified &&
             viaRes.safeCrossings.filter(isUnprotectedCrossing).length < unprotected.length
@@ -3711,10 +3724,44 @@ export async function generateRoadOutAndBackRoute(
         }
       }
 
-      if (!outResult || outResult.coordinates.length <= 2) continue;
+      if (!outResult || outResult.coordinates.length < 2) continue;
 
-      const outboundLeg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
-      const outDistKm = calculateTotalDistanceKm(outboundLeg);
+      let outboundLeg = sliceOutboundAndMirror(outResult.coordinates, halfTargetKm);
+      let outDistKm = calculateTotalDistanceKm(outboundLeg);
+
+      // Leg came up short (turnaround snapped to a road near the start, dead end, …)? Aim the SAME
+      // direction further out once before giving up on it.
+      if (outDistKm < halfTargetKm * 0.85 && budget.used < budget.maxCalls) {
+        const stretch = Math.min(2.5, Math.max(1.3, halfTargetKm / Math.max(0.2, outDistKm)));
+        const farLat = start.lat + ((probeStraightKm * stretch) / kmPerLat) * Math.sin(currentBearing);
+        const farLng = start.lng + ((probeStraightKm * stretch) / kmPerLng) * Math.cos(currentBearing);
+        budget.onStatus?.('Reaching further out…');
+        const farRes = await fetchRealRoadPath(
+          [
+            [start.lat, start.lng],
+            [farLat, farLng],
+          ],
+          activity,
+          {
+            allowUTurns: false,
+            safeCrossingNodes,
+            preferRoadLayout,
+            airportZones,
+            budget,
+            skipOverpassAudit: skipAudit,
+            auditWithinKm: halfTargetKm,
+          }
+        );
+        if (farRes && farRes.coordinates.length >= 2 && !farRes.hasProhibitedRamps && !(isRoadCycling && farRes.hasUnpavedTrail)) {
+          const farLeg = sliceOutboundAndMirror(farRes.coordinates, halfTargetKm);
+          const farKm = calculateTotalDistanceKm(farLeg);
+          if (farKm > outDistKm) {
+            outResult = farRes;
+            outboundLeg = farLeg;
+            outDistKm = farKm;
+          }
+        }
+      }
 
       // C-8: If outbound leg fell short (<85% of halfTargetKm) and more bearings remain, try next direction
       if (outDistKm < halfTargetKm * 0.85 && pass < bearingOffsets.length - 1) {
@@ -3742,7 +3789,7 @@ export async function generateRoadOutAndBackRoute(
         );
         if (
           returnRes &&
-          returnRes.coordinates.length > 2 &&
+          returnRes.coordinates.length >= 2 &&
           !returnRes.hasProhibitedRamps &&
           !returnRes.hasAirportProximity
         ) {
@@ -3912,7 +3959,7 @@ export async function generateFullRoute(params: {
   // Road bike: download the unpaved paths around the start once (Postpass), so every candidate
   // and the final route can be checked for dirt even when Overpass is down.
   const isRoadBikeGen = activity === 'road_bike' || activity === 'bike';
-  const contextRadiusKm = Math.min(15, targetDistanceKm * 0.55 + 1);
+  const contextRadiusKm = Math.min(20, targetDistanceKm * 0.55 + 1);
   // Street context (crossings, busy roads, parking lots) for EVERY activity and route type, plus
   // the unpaved-path index for road bike. Both from Postpass, in parallel; either may fail.
   onStatus?.(isRoadBikeGen ? 'Checking road surfaces & busy streets…' : 'Checking crossings & busy streets…');
@@ -3967,40 +4014,46 @@ export async function generateFullRoute(params: {
     computedTerrainFocus = artResult.terrainFocus;
     computedSurfaceType = artResult.surfaceType;
     effectiveStartLocation = artResult.adjustedStart;
-  } else if (routeType === 'loop') {
-    const loopResult = await generateRoadLoopRoute(
-      startLocation,
-      targetDistanceKm,
-      activity,
-      budget,
-      variantIndex
-    );
-    rawCoordinates = loopResult.coordinates;
-    safeCrossings = loopResult.safeCrossings;
-    safeCrossingNodes = loopResult.safeCrossingNodes;
-    winnerNodeIds = loopResult.routeNodeIds;
-    technicalWarnings = loopResult.technicalWarnings;
-    gravelFallbackUsed = loopResult.gravelFallbackUsed;
-    safetyFallbackUsed = loopResult.safetyFallbackUsed;
-    computedTerrainFocus = loopResult.terrainFocus;
-    computedSurfaceType = loopResult.surfaceType;
   } else {
-    const outBackResult = await generateRoadOutAndBackRoute(
-      startLocation,
-      targetDistanceKm,
-      activity,
-      budget,
-      variantIndex
-    );
-    rawCoordinates = outBackResult.coordinates;
-    safeCrossings = outBackResult.safeCrossings;
-    safeCrossingNodes = outBackResult.safeCrossingNodes;
-    winnerNodeIds = outBackResult.routeNodeIds;
-    technicalWarnings = outBackResult.technicalWarnings;
-    gravelFallbackUsed = outBackResult.gravelFallbackUsed;
-    safetyFallbackUsed = outBackResult.safetyFallbackUsed;
-    computedTerrainFocus = outBackResult.terrainFocus;
-    computedSurfaceType = outBackResult.surfaceType;
+    // Try this click's variant; if it misses the distance badly (or finds nothing), try up to two
+    // more variants before giving up, and keep the closest. (Regenerate used to show "Couldn't
+    // build…" when only that one variant came out short.)
+    const runVariant = (v: number, b: RoutingBudget) =>
+      routeType === 'loop'
+        ? generateRoadLoopRoute(startLocation, targetDistanceKm, activity, b, v)
+        : generateRoadOutAndBackRoute(startLocation, targetDistanceKm, activity, b, v);
+    const acceptableOff = Math.max(2 * distanceToleranceFraction(targetDistanceKm), 0.1);
+    let picked: Awaited<ReturnType<typeof runVariant>> | null = null;
+    let pickedOff = Infinity;
+    let lastError: unknown = null;
+    let attemptsUsed = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      attemptsUsed = attempt + 1;
+      if (attempt > 0) onStatus?.('Trying another direction for the right distance…');
+      try {
+        const r = await runVariant(variantIndex + attempt, attempt === 0 ? budget : createRoutingBudget(20, onStatus));
+        const off = Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
+        if (off < pickedOff) {
+          picked = r;
+          pickedOff = off;
+        }
+        if (off <= acceptableOff) break;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (!picked) throw lastError ?? new Error('No valid real-road route could be generated at this location.');
+    // Next click continues after the variants already used, so it still shows a new route
+    generationVariantMap.set(variantKey, variantIndex + attemptsUsed);
+    rawCoordinates = picked.coordinates;
+    safeCrossings = picked.safeCrossings;
+    safeCrossingNodes = picked.safeCrossingNodes;
+    winnerNodeIds = picked.routeNodeIds;
+    technicalWarnings = picked.technicalWarnings;
+    gravelFallbackUsed = picked.gravelFallbackUsed;
+    safetyFallbackUsed = picked.safetyFallbackUsed;
+    computedTerrainFocus = picked.terrainFocus;
+    computedSurfaceType = picked.surfaceType;
   }
 
   // Guard empty coordinates (C-3)
@@ -4072,7 +4125,7 @@ export async function generateFullRoute(params: {
   // Road bike: say so when road surfaces couldn't be checked (map-data servers down)
   const surfaceUnverified =
     isRoadBikeGen &&
-    !finalIndex &&
+    !(finalIndex && unpavedIndexCoverage(rawCoordinates) >= 0.95) &&
     (!finalAudit || !!finalAudit.auditFailed || finalAudit.auditedWayCount === 0);
 
   // Overpass check failed: show the crossings found on the Postpass street data instead

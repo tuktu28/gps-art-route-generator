@@ -1,4 +1,5 @@
 import { buildPostpassUnpavedSql, postpassToOverpassElements, queryPostpass } from './net/postpass';
+import { isLikelyPavedBikePath } from './roadPolicy';
 
 /**
  * Road-bike surface check that does NOT depend on Overpass.
@@ -22,6 +23,33 @@ export interface UnpavedIndex {
   bbox: [number, number, number, number]; // minLat, minLng, maxLat, maxLng
   cells: Map<string, Seg[]>;
   segCount: number;
+  /** Road bike: untagged paths that MIGHT be unpaved (lower the score; never reject). */
+  soft?: UnpavedIndex;
+}
+
+const UNPAVED_RE =
+  /^(unpaved|dirt|dirt\/sand|gravel|fine_gravel|crushed_limestone|limestone|compacted|ground|earth|soil|clay|sand|mud|grass|turf|woodchips?|bark|pebblestone|rocks?|grass_paver)$/;
+const PAVED_RE = /^(paved|asphalt|concrete|concrete:plates|concrete:lanes|paving_stones|sett|chipseal|metal|wood)$/;
+
+/**
+ * 'hard' = known dirt (tagged unpaved surface, graded track, bad smoothness, MTB / hiking scale,
+ *          untagged track / bridleway) → road bike never rides it.
+ * 'soft' = untagged path that is not a likely paved bike path → allowed, but ranked down.
+ * null   = paved, or a likely paved multi-use path (e.g. `path` + `bicycle=designated`).
+ */
+export function classifyUnpaved(tags: Record<string, string | null> = {}): 'hard' | 'soft' | null {
+  const t: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tags)) if (v !== null && v !== undefined) t[k] = String(v);
+  const hwy = (t.highway || '').toLowerCase();
+  const surface = (t.surface || '').toLowerCase();
+  if (surface && UNPAVED_RE.test(surface)) return 'hard';
+  if (/^grade[2-5]$/.test((t.tracktype || '').toLowerCase())) return 'hard';
+  if (/^(bad|very_bad|horrible|very_horrible|impassable)$/.test((t.smoothness || '').toLowerCase())) return 'hard';
+  if (t['mtb:scale'] || t.sac_scale) return 'hard';
+  if (surface && PAVED_RE.test(surface)) return null;
+  if (hwy === 'track' || hwy === 'bridleway') return 'hard';
+  if (/^(path|footway)$/.test(hwy)) return isLikelyPavedBikePath(t) ? null : 'soft';
+  return null;
 }
 
 export const CELL_DEG = 0.002; // ~200 m
@@ -173,7 +201,7 @@ export async function ensureUnpavedIndex(
   center: { lat: number; lng: number },
   radiusKm: number
 ): Promise<UnpavedIndex | null> {
-  const r = Math.min(15, Math.max(1, radiusKm));
+  const r = Math.min(20, Math.max(1, radiusKm));
   const key = `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}_${Math.round(r * 2)}`;
   const hit = loaded.find((l) => l.key === key);
   if (hit) return hit.index;
@@ -185,12 +213,21 @@ export async function ensureUnpavedIndex(
     if (!fc) return null;
     const dLat = r / 111.32;
     const dLng = r / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));
-    const index = buildUnpavedIndex(postpassToOverpassElements(fc), [
+    const bbox: [number, number, number, number] = [
       center.lat - dLat,
       center.lng - dLng,
       center.lat + dLat,
       center.lng + dLng,
-    ]);
+    ];
+    const els = postpassToOverpassElements(fc);
+    const index = buildUnpavedIndex(
+      els.filter((e) => classifyUnpaved(e.tags) === 'hard'),
+      bbox
+    );
+    index.soft = buildUnpavedIndex(
+      els.filter((e) => classifyUnpaved(e.tags) === 'soft'),
+      bbox
+    );
     loaded.unshift({ key, index });
     if (loaded.length > 4) loaded.pop();
     return index;
@@ -219,11 +256,40 @@ export function segmentsNear(index: LineIndex, a: Pt, b: Pt): Seg[] {
   return [...out];
 }
 
+const insideBox = (bb: [number, number, number, number], [lat, lng]: Pt) =>
+  lat >= bb[0] && lat <= bb[2] && lng >= bb[1] && lng <= bb[3];
+
+/**
+ * The loaded index around this route's start. Long rides can run past the downloaded area: the
+ * part inside is still checked (it used to skip the whole route), see unpavedIndexCoverage.
+ */
 export function getUnpavedIndexFor(coords: Pt[]): UnpavedIndex | null {
   if (coords.length === 0) return null;
   for (const { index } of loaded) {
-    const [a, b, c, d] = index.bbox;
-    if (coords.every(([lat, lng]) => lat >= a && lat <= c && lng >= b && lng <= d)) return index;
+    if (!insideBox(index.bbox, coords[0])) continue;
+    const inside = coords.filter((p) => insideBox(index.bbox, p)).length;
+    if (inside / coords.length >= 0.5) return index;
   }
   return null;
+}
+
+/** Share (0–1) of the route (or its first `withinKm`) inside the downloaded unpaved-path area. */
+export function unpavedIndexCoverage(coords: Pt[], withinKm?: number): number {
+  const idx = getUnpavedIndexFor(coords);
+  if (!idx || coords.length === 0) return 0;
+  let pts = coords;
+  if (withinKm && withinKm > 0) {
+    let acc = 0;
+    let end = coords.length;
+    for (let i = 1; i < coords.length; i++) {
+      const [x, y] = toXY(coords[i - 1], coords[i]);
+      acc += Math.hypot(x, y);
+      if (acc > withinKm * 1000 + 60) {
+        end = i + 1;
+        break;
+      }
+    }
+    pts = coords.slice(0, end);
+  }
+  return pts.filter((p) => insideBox(idx.bbox, p)).length / pts.length;
 }
