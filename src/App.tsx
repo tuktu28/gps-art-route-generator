@@ -399,9 +399,9 @@ export default function App() {
           {currentRoute ? (
             <div
               id="route-telemetry-bar"
-              className="p-4 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 transition-colors"
+              className="p-4 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 sm:gap-10 transition-colors"
             >
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4 w-full sm:w-auto font-mono text-xs">
+              <div className="grid grid-cols-2 md:grid-cols-3 xl:flex xl:items-start xl:justify-between gap-x-6 gap-y-4 w-full sm:flex-1 sm:min-w-0 font-mono text-xs">
                 {/* Distance */}
                 <div className="flex flex-col">
                   <span className="text-[10px] text-stone-500 uppercase tracking-wider">Distance</span>
@@ -432,7 +432,7 @@ export default function App() {
                 {/* Road Crossings: every type, colour-matched to the map markers, zeros included */}
                 <div className="flex flex-col">
                   <span className="text-[10px] text-stone-500 uppercase tracking-wider">Safe Crossings</span>
-                  <div id="crossing-breakdown" className="grid grid-cols-2 gap-x-2 gap-y-0.5 mt-0.5">
+                  <div id="crossing-breakdown" className="grid grid-cols-[auto_auto] gap-x-3 gap-y-1 mt-1">
                     {crossingBreakdown.map((c) => (
                       <span
                         key={c.label}
