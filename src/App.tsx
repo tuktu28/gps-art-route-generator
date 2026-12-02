@@ -135,6 +135,15 @@ export default function App() {
     currentRoute?.safeCrossings?.filter((c) => c.type === 'uncontrolled').length ??
     0;
 
+  // Every crossing type, same colors as the map markers (shown even when zero)
+  const crossingsOfType = (t: string) => currentRoute?.safeCrossings?.filter((c) => c.type === t).length ?? 0;
+  const crossingBreakdown = [
+    { label: 'Signal', count: crossingsOfType('traffic_signals'), color: '#10B981', title: 'Traffic lights' },
+    { label: 'Stop', count: crossingsOfType('stop'), color: '#EF4444', title: 'All-way stops' },
+    { label: 'Marked', count: crossingsOfType('marked_crossing'), color: '#3B82F6', title: 'Marked crosswalks (no signal)' },
+    { label: 'Unprotected', count: crossingsOfType('uncontrolled'), color: '#F59E0B', title: 'No signal, stop or crosswalk' },
+  ];
+
   return (
     <div className="min-h-screen bg-[#F8F6F0] dark:bg-[#121715] text-stone-800 dark:text-stone-100 flex flex-col font-sans transition-colors duration-200 selection:bg-[#2D4F3E] selection:text-white">
       {/* ================= HEADER NAVBAR ================= */}
@@ -340,6 +349,7 @@ export default function App() {
 
             <Map
               route={currentRoute}
+              unit={unit}
               hoveredElevationPoint={hoveredElevationPoint}
               onMapClick={handleMapClick}
               selectedLocation={selectedLocation}
@@ -419,13 +429,21 @@ export default function App() {
                   </span>
                 </div>
 
-                {/* Controlled Crossings */}
+                {/* Road Crossings: every type, colour-matched to the map markers, zeros included */}
                 <div className="flex flex-col">
                   <span className="text-[10px] text-stone-500 uppercase tracking-wider">Safe Crossings</span>
-                  <span className="text-base font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    {protectedCrossingCount} Protected
-                  </span>
+                  <div id="crossing-breakdown" className="grid grid-cols-2 gap-x-2 gap-y-0.5 mt-0.5">
+                    {crossingBreakdown.map((c) => (
+                      <span
+                        key={c.label}
+                        title={c.title}
+                        className="flex items-center gap-1 text-[11px] font-bold text-stone-700 dark:text-stone-200 whitespace-nowrap"
+                      >
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: c.color }} />
+                        {c.count} {c.label}
+                      </span>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Calories / Confidence */}
