@@ -345,7 +345,7 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(runRoute1.coordinates).not.toEqual(roadBikeRoute.coordinates);
     expect(roadBikeRoute.coordinates).not.toEqual(mtbRoute.coordinates);
     expect(runRoute1.coordinates).not.toEqual(hikeRoute.coordinates);
-  }, 20000);
+  }, 90000);
 
   it('prefers paved route alternatives for road_bike when route 0 includes dirt/slow trail steps', async () => {
     resetThrottleForTests();

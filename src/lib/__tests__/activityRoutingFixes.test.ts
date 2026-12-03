@@ -31,6 +31,7 @@ import {
   buildTrailSegments,
   estimateTrailShareFromSegments,
   findSlowUnpavedStretches,
+  resetRoutingCachesForTests,
   nearestTrailPoint,
   generateRoadLoopRoute,
   rankTrailBearings,
@@ -83,6 +84,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 beforeEach(() => {
   resetThrottleForTests();
+  resetRoutingCachesForTests();
   mocks.fetchHandler = null;
   mocks.overpassHandler = null;
   mocks.overpassQueries = [];
@@ -392,8 +394,9 @@ describe('Road bike Out & Back avoids dirt (end-to-end with mocked OSRM + Overpa
       0
     );
 
-    // A paved re-route request was made after the dirt probe
-    expect(requested.length).toBeGreaterThanOrEqual(2);
+    // The turnaround now snaps onto the paved street itself (update 10), so the direct leg may
+    // already be paved; either way the WINNING route must be the paved one.
+    expect(requested.length).toBeGreaterThanOrEqual(1);
     // The winning route is the paved one: it contains no node from the dirt probe
     expect(result.routeNodeIds.some((id) => id >= DIRT_NODE - 2 && id <= DIRT_NODE + 2)).toBe(false);
     expect(result.routeNodeIds.every((id) => id >= 2000)).toBe(true);
