@@ -489,7 +489,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         )}
 
         {/* Quick hotspots row */}
-        <div className="flex items-center gap-1.5 overflow-x-auto py-1 scrollbar-none">
+        <div className="flex flex-wrap items-center gap-1.5 py-1 min-w-0">
           <span
             className="text-[10px] text-stone-500 dark:text-stone-400 font-medium whitespace-nowrap"
             title={localHotspots && areaLabel ? `Popular spots near ${areaLabel}` : undefined}
@@ -522,7 +522,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
               type="button"
               onClick={() => handleSelectHotspot(spot)}
               title={`${spot.name} (${spot.distanceKm.toFixed(1)} km away)`}
-              className="px-2 py-0.5 rounded-md bg-[#F4EFE6] dark:bg-[#25302A] hover:bg-[#EAE4D7] dark:hover:bg-[#324038] text-[10px] text-stone-700 dark:text-stone-300 whitespace-nowrap border border-[#E5DFD3] dark:border-[#2E3C34] transition-colors cursor-pointer"
+              className="px-2 py-0.5 rounded-md bg-[#F4EFE6] dark:bg-[#25302A] hover:bg-[#EAE4D7] dark:hover:bg-[#324038] text-[10px] text-stone-700 dark:text-stone-300 whitespace-nowrap max-w-full truncate border border-[#E5DFD3] dark:border-[#2E3C34] transition-colors cursor-pointer"
             >
               {spot.name.length > 28 ? `${spot.name.slice(0, 27)}…` : spot.name}
             </button>
@@ -532,7 +532,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
               key={city.name}
               type="button"
               onClick={() => handleSelectPreset(city)}
-              className="px-2 py-0.5 rounded-md bg-[#F4EFE6] dark:bg-[#25302A] hover:bg-[#EAE4D7] dark:hover:bg-[#324038] text-[10px] text-stone-700 dark:text-stone-300 whitespace-nowrap border border-[#E5DFD3] dark:border-[#2E3C34] transition-colors cursor-pointer"
+              className="px-2 py-0.5 rounded-md bg-[#F4EFE6] dark:bg-[#25302A] hover:bg-[#EAE4D7] dark:hover:bg-[#324038] text-[10px] text-stone-700 dark:text-stone-300 whitespace-nowrap max-w-full truncate border border-[#E5DFD3] dark:border-[#2E3C34] transition-colors cursor-pointer"
             >
               {city.name.split(',')[0]}
             </button>
