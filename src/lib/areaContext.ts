@@ -32,7 +32,7 @@ export interface AreaContext {
   signals: SafeCrossingNode[];
 }
 
-export function buildAreaContextSql(center: { lat: number; lng: number }, radiusKm: number, limit = 40000): string {
+export function buildAreaContextSql(center: { lat: number; lng: number }, radiusKm: number, limit = 20000): string {
   const env = postpassEnvelope(center, radiusKm);
   const lineTags = `jsonb_build_object('highway',tags->>'highway','name',COALESCE(tags->>'name',tags->>'ref'),'lanes',tags->>'lanes','maxspeed',tags->>'maxspeed','bridge',tags->>'bridge','tunnel',tags->>'tunnel','service',tags->>'service','cycleway',tags->>'cycleway','cycleway:right',tags->>'cycleway:right','cycleway:left',tags->>'cycleway:left','cycleway:both',tags->>'cycleway:both')`;
   const simp = 'ST_SimplifyPreserveTopology(geom, 0.00002)';
@@ -219,14 +219,14 @@ export function resetAreaContextForTests(): void {
 }
 
 export async function ensureAreaContext(center: { lat: number; lng: number }, radiusKm: number): Promise<AreaContext | null> {
-  const r = Math.min(20, Math.max(1, radiusKm));
+  const r = Math.min(12, Math.max(1, radiusKm));
   const key = `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}_${Math.round(r * 2)}`;
   const hit = loaded.find((l) => l.key === key);
   if (hit) return hit.ctx;
   const pending = inFlight.get(key);
   if (pending) return pending;
   const p = (async () => {
-    const fc = await queryPostpass(buildAreaContextSql(center, r), { timeoutMs: 15000 });
+    const fc = await queryPostpass(buildAreaContextSql(center, r), { timeoutMs: 10000 });
     if (!fc) return null;
     const dLat = r / 111.32;
     const dLng = r / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));

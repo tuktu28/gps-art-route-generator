@@ -201,7 +201,7 @@ export async function ensureUnpavedIndex(
   center: { lat: number; lng: number },
   radiusKm: number
 ): Promise<UnpavedIndex | null> {
-  const r = Math.min(20, Math.max(1, radiusKm));
+  const r = Math.min(12, Math.max(1, radiusKm));
   const key = `${center.lat.toFixed(3)}_${center.lng.toFixed(3)}_${Math.round(r * 2)}`;
   const hit = loaded.find((l) => l.key === key);
   if (hit) return hit.index;
@@ -209,7 +209,7 @@ export async function ensureUnpavedIndex(
   if (pending) return pending;
 
   const p = (async () => {
-    const fc = await queryPostpass(buildPostpassUnpavedSql(center, r), { timeoutMs: 15000 });
+    const fc = await queryPostpass(buildPostpassUnpavedSql(center, r), { timeoutMs: 10000 });
     if (!fc) return null;
     const dLat = r / 111.32;
     const dLng = r / (111.32 * Math.max(0.2, Math.cos((center.lat * Math.PI) / 180)));

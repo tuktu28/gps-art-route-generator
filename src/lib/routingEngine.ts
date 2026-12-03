@@ -16,6 +16,7 @@ import {
   queryPostpass,
 } from './net/postpass';
 import { ensureUnpavedIndex, findUnpavedAlongRoute, getUnpavedIndexFor, unpavedIndexCoverage } from './surfaceIndex';
+import { fetchPhotonCorridorElements } from './photonCorridors';
 import {
   busyRoadMetres,
   detectCrossingsGeometric,
@@ -130,9 +131,51 @@ const corridorCache = new Map<string, CorridorNode[]>();
 const airportCache = new Map<string, AirportZone[]>();
 const safeCrossingCache = new Map<string, SafeCrossingNode[]>();
 const generationVariantMap = new Map<string, number>();
+/** Last route shown per (activity, type, start, distance) — so "Generate" never repeats it. */
+const lastRouteByKey = new Map<string, [number, number][]>();
+
+/** Evenly spaced points along a line (by distance). */
+function resampleLine(coords: [number, number][], n: number): [number, number][] {
+  const cum: number[] = [0];
+  for (let i = 1; i < coords.length; i++) cum.push(cum[i - 1] + calculateDistanceMeters(coords[i - 1], coords[i]));
+  const total = cum[cum.length - 1];
+  if (total <= 0) return coords.slice(0, 1);
+  const out: [number, number][] = [];
+  let k = 0;
+  for (let j = 0; j < n; j++) {
+    const t = (total * j) / (n - 1);
+    while (k < cum.length - 2 && cum[k + 1] < t) k++;
+    const f = (t - cum[k]) / Math.max(1e-9, cum[k + 1] - cum[k]);
+    out.push([coords[k][0] + (coords[k + 1][0] - coords[k][0]) * f, coords[k][1] + (coords[k + 1][1] - coords[k][1]) * f]);
+  }
+  return out;
+}
+
+/** True when two routes are practically the same (every point within ~60 m, same length ±3%). */
+export function isSameRoute(a: [number, number][], b: [number, number][]): boolean {
+  if (a.length < 2 || b.length < 2) return false;
+  const la = calculateTotalDistanceKm(a);
+  const lb = calculateTotalDistanceKm(b);
+  if (Math.abs(la - lb) / Math.max(la, lb, 0.01) > 0.03) return false;
+  const ra = resampleLine(a, 40);
+  const rb = resampleLine(b, 40);
+  const near = (p: [number, number], pts: [number, number][]) =>
+    pts.some((q) => calculateDistanceMeters(p, q) < 60);
+  return ra.every((p) => near(p, rb)) && rb.every((p) => near(p, ra));
+}
 
 export function resetGenerationVariantsForTests(): void {
   generationVariantMap.clear();
+  lastRouteByKey.clear();
+}
+
+/** Tests reuse made-up OSM node ids; real ids never collide, so this only matters in tests. */
+export function resetRoutingCachesForTests(): void {
+  wayAuditCache.clear();
+  corridorCache.clear();
+  safeCrossingCache.clear();
+  photonCorridorCache.clear();
+  lastRouteByKey.clear();
 }
 
 const wayAuditCache = new Map<
@@ -566,6 +609,40 @@ function parseSafeCrossingElements(elements: any[]): SafeCrossingNode[] {
   return nodes;
 }
 
+/** Greenway / trail corridors from Photon (backup when Overpass AND Postpass are down). */
+const photonCorridorCache = new Map<string, { at: number; corridors: CorridorNode[] }>();
+async function photonCorridorFallback(
+  center: LatLng,
+  radiusKm: number,
+  activity: ActivityType,
+  airportZones: AirportZone[]
+): Promise<CorridorNode[]> {
+  // Cached 5 min, empty answers included (each lookup is ~3 short requests)
+  const key = `${activity}_${center.lat.toFixed(3)}_${center.lng.toFixed(3)}_${Math.round(radiusKm)}`;
+  const hit = photonCorridorCache.get(key);
+  if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.corridors;
+  const corridors = await photonCorridorFallbackUncached(center, radiusKm, activity, airportZones);
+  photonCorridorCache.set(key, { at: Date.now(), corridors });
+  return corridors;
+}
+
+async function photonCorridorFallbackUncached(
+  center: LatLng,
+  radiusKm: number,
+  activity: ActivityType,
+  airportZones: AirportZone[]
+): Promise<CorridorNode[]> {
+  try {
+    const { elements, lengths } = await fetchPhotonCorridorElements(center, Math.min(12, radiusKm * 1.3), activity);
+    if (elements.length === 0) return [];
+    const parsed = parseCorridorElements(elements, center, radiusKm, activity, airportZones);
+    for (const c of parsed) c.lengthM = lengths.get(c.wayId) ?? c.lengthM;
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Fetches activity corridors AND protected crossing nodes in ONE bounded Overpass query
  * so upfront discovery never burns two sequential mirror cycles.
@@ -683,7 +760,11 @@ export async function discoverCorridorAndCrossingContext(
     passes: 2,
   });
 
-  const fromPostpass = await postpassGreenways;
+  let fromPostpass = await postpassGreenways;
+  // Overpass AND Postpass both empty → greenway / trail pieces from Photon (search-box service)
+  if (!data && fromPostpass.length === 0 && !cachedCorridors) {
+    fromPostpass = await photonCorridorFallback(center, radiusKm, activity, airportZones);
+  }
   if (!data) {
     const merged = cachedCorridors ?? fromPostpass;
     if (!cachedCorridors && merged.length > 0) corridorCache.set(corridorKey, merged);
@@ -3481,7 +3562,7 @@ export async function generateRoadOutAndBackRoute(
       false,
       variantIndex
     );
-      if (gwWaypoints && gwWaypoints.length >= 2) {
+    if (gwWaypoints && gwWaypoints.length >= 2) {
       budget.onStatus?.(isTrailActivity ? 'Routing trail out & back…' : 'Routing greenway out & back…');
       let outResult = await fetchRealRoadPath(gwWaypoints, activity, {
         allowUTurns: true,
@@ -3520,6 +3601,41 @@ export async function generateRoadOutAndBackRoute(
             viaRes.safeCrossings.filter(isUnprotectedCrossing).length < unprotected.length
           ) {
             outResult = viaRes;
+          }
+        }
+      }
+      // Greenway ends before the turnaround? Keep going past its end (on streets) by the
+      // missing distance instead of throwing the greenway route away.
+      if (outResult && outResult.coordinates.length >= 2 && budget.used < budget.maxCalls) {
+        const gotKm = calculateTotalDistanceKm(outResult.coordinates);
+        if (gotKm < halfTargetKm * 0.85 && gwWaypoints.length >= 2) {
+          const last = gwWaypoints[gwWaypoints.length - 1];
+          const prev = gwWaypoints[Math.max(0, gwWaypoints.length - 4)];
+          const dy = last[0] - prev[0];
+          const dx = (last[1] - prev[1]) * Math.cos((last[0] * Math.PI) / 180);
+          const len = Math.hypot(dx, dy) || 1;
+          const extraKm = (halfTargetKm - gotKm) * 1.1;
+          const ext: [number, number] = [
+            last[0] + ((dy / len) * extraKm) / kmPerLat,
+            last[1] + ((dx / len) * extraKm) / (kmPerLat * Math.cos((last[0] * Math.PI) / 180)),
+          ];
+          const extRes = await fetchRealRoadPath([...gwWaypoints, ext], activity, {
+            allowUTurns: true,
+            safeCrossingNodes,
+            preferRoadLayout,
+            airportZones,
+            budget,
+            skipOverpassAudit: skipAudit,
+            auditWithinKm: halfTargetKm,
+          });
+          if (
+            extRes &&
+            extRes.coordinates.length >= 2 &&
+            !extRes.hasProhibitedRamps &&
+            !(isRoadCycling && extRes.hasUnpavedTrail) &&
+            calculateTotalDistanceKm(extRes.coordinates) > gotKm
+          ) {
+            outResult = extRes;
           }
         }
       }
@@ -3959,7 +4075,9 @@ export async function generateFullRoute(params: {
   // Road bike: download the unpaved paths around the start once (Postpass), so every candidate
   // and the final route can be checked for dirt even when Overpass is down.
   const isRoadBikeGen = activity === 'road_bike' || activity === 'bike';
-  const contextRadiusKm = Math.min(20, targetDistanceKm * 0.55 + 1);
+  // ≤ 12 km: bigger areas made Postpass queries slow enough to time out (the part of a longer
+  // ride outside this area is simply not checked)
+  const contextRadiusKm = Math.min(12, targetDistanceKm * 0.55 + 1);
   // Street context (crossings, busy roads, parking lots) for EVERY activity and route type, plus
   // the unpaved-path index for road bike. Both from Postpass, in parallel; either may fail.
   onStatus?.(isRoadBikeGen ? 'Checking road surfaces & busy streets…' : 'Checking crossings & busy streets…');
@@ -3987,24 +4105,41 @@ export async function generateFullRoute(params: {
       Math.max(2, targetDistanceKm * 0.5)
     );
 
-    const artResult = await runGridGpsArt({
-      start: startLocation,
-      text: gpsArtText || 'RUN',
-      targetDistanceKm,
-      activity,
-      budget,
-      variantIndex,
-      isInAirportBoundary: (pt) => isPointNearAirportZone(pt, airportZones),
-      routeWaypointsFn: (waypoints) =>
-        snapWaypointsToRealRoads(waypoints, activity, {
-          allowUTurns: true,
-          preferRoadLayout: isBikeActivity(activity),
-          safeCrossingNodes,
-          airportZones,
-          budget,
-          skipOverpassAudit: activity !== 'road_bike' && activity !== 'bike',
-        }),
-    });
+    const runArt = (v: number, b: RoutingBudget) =>
+      runGridGpsArt({
+        start: startLocation,
+        text: gpsArtText || 'RUN',
+        targetDistanceKm,
+        activity,
+        budget: b,
+        variantIndex: v,
+        isInAirportBoundary: (pt) => isPointNearAirportZone(pt, airportZones),
+        routeWaypointsFn: (waypoints) =>
+          snapWaypointsToRealRoads(waypoints, activity, {
+            allowUTurns: true,
+            preferRoadLayout: isBikeActivity(activity),
+            safeCrossingNodes,
+            airportZones,
+            budget: b,
+            skipOverpassAudit: activity !== 'road_bike' && activity !== 'bike',
+          }),
+      });
+    let artResult = await runArt(variantIndex, budget);
+    // Same art route as last time? Try the next placement once so "Generate" shows something new
+    const previousArt = lastRouteByKey.get(variantKey);
+    if (previousArt && isSameRoute(artResult.coordinates, previousArt)) {
+      onStatus?.('Finding a different placement…');
+      try {
+        const alt = await runArt(variantIndex + 1, createRoutingBudget(20, onStatus));
+        if (alt.coordinates.length >= 2 && !isSameRoute(alt.coordinates, previousArt)) {
+          artResult = alt;
+          generationVariantMap.set(variantKey, variantIndex + 2);
+        }
+      } catch {
+        // keep the first result
+      }
+    }
+    lastRouteByKey.set(variantKey, artResult.coordinates);
 
     rawCoordinates = artResult.coordinates;
     confidenceScore = artResult.confidenceScore;
@@ -4027,17 +4162,24 @@ export async function generateFullRoute(params: {
     let pickedOff = Infinity;
     let lastError: unknown = null;
     let attemptsUsed = 0;
+    const previous = lastRouteByKey.get(variantKey);
+    let pickedRepeats = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       attemptsUsed = attempt + 1;
-      if (attempt > 0) onStatus?.('Trying another direction for the right distance…');
+      if (attempt > 0) onStatus?.(pickedRepeats ? 'Finding a different route…' : 'Trying another direction for the right distance…');
       try {
         const r = await runVariant(variantIndex + attempt, attempt === 0 ? budget : createRoutingBudget(20, onStatus));
         const off = Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
-        if (off < pickedOff) {
+        // A repeat of the route already on screen only wins if nothing else is usable
+        const repeats = !!previous && isSameRoute(r.coordinates, previous);
+        const rank = off + (repeats ? 1 : 0);
+        const pickedRank = pickedOff + (pickedRepeats ? 1 : 0);
+        if (!picked || rank < pickedRank) {
           picked = r;
           pickedOff = off;
+          pickedRepeats = repeats;
         }
-        if (off <= acceptableOff) break;
+        if (off <= acceptableOff && !repeats) break;
       } catch (err) {
         lastError = err;
       }
@@ -4045,6 +4187,7 @@ export async function generateFullRoute(params: {
     if (!picked) throw lastError ?? new Error('No valid real-road route could be generated at this location.');
     // Next click continues after the variants already used, so it still shows a new route
     generationVariantMap.set(variantKey, variantIndex + attemptsUsed);
+    lastRouteByKey.set(variantKey, picked.coordinates);
     rawCoordinates = picked.coordinates;
     safeCrossings = picked.safeCrossings;
     safeCrossingNodes = picked.safeCrossingNodes;
