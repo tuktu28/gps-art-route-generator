@@ -23,6 +23,8 @@ import {
   ensureAreaContext,
   getAreaContextFor,
   getAreaContextNear,
+  highwayRoadMetres,
+  majorRoadMetres,
   parkingLotMetres,
 } from './areaContext';
 import { fetchRealElevationProfile } from './elevationService';
@@ -36,6 +38,7 @@ import {
 } from './net/throttle';
 import {
   evaluateRouteWayTags,
+  isLikelyPavedBikePath,
   isTrueTrafficSignal,
   isWayAllowedForActivity,
   OsmWayInfo,
@@ -398,7 +401,7 @@ function buildCorridorQueryClauses(activity: ActivityType): string {
   `;
 }
 
-function parseCorridorElements(
+export function parseCorridorElements(
   elements: any[],
   center: LatLng,
   radiusKm: number,
@@ -499,9 +502,13 @@ function parseCorridorElements(
         nodeType = 'quiet_street';
       }
     } else {
+      // Same greenway test as road bike: unnamed greenbelt pieces are usually mapped as
+      // highway=path + bicycle=designated (paved). They used to count as plain streets for runs,
+      // so the run never "saw" those parts of the greenbelt.
       if (
         (tags.name && /greenbelt|greenway|riverwalk|river path|esplanade/i.test(tags.name)) ||
-        tags.highway === 'cycleway'
+        tags.highway === 'cycleway' ||
+        isLikelyPavedBikePath(tags)
       ) {
         nodeType = 'greenway';
       } else if (tags.leisure === 'park' || tags.leisure === 'garden' || tags.leisure === 'nature_reserve') {
@@ -1324,6 +1331,10 @@ export interface RealRoadPathResult {
   busyRoadShare?: number;
   /** Road bike: metres on untagged paths that might be unpaved (ranked down, never rejected). */
   softUnpavedM?: number;
+  /** Run: share of the checked part along trunk / primary or 4+ lane roads (0–1). */
+  majorRoadShare?: number;
+  /** Run: metres along freeways / expressways / their ramps (checked part). */
+  highwayM?: number;
   routeNodeIds?: number[];
   audit?: RouteTagAuditResult;
 }
@@ -1720,6 +1731,8 @@ export async function fetchRealRoadPath(
       let crossings = audit.crossings;
       let crossingsVerified = !audit.auditFailed;
       let parkingM: number | undefined;
+      let majorRoadShare: number | undefined;
+      let highwayM: number | undefined;
       let busyRoadShare: number | undefined;
       const wantsContext = activity === 'run' || isRoadBikeHere;
       const ctx = wantsContext ? getAreaContextFor(chosen.cleanCoords, auditWithinKm) : null;
@@ -1728,8 +1741,12 @@ export async function fetchRealRoadPath(
           crossings = detectCrossingsGeometric(ctx, chosen.cleanCoords, auditWithinKm);
           crossingsVerified = true;
         }
-        if (activity === 'run') parkingM = parkingLotMetres(ctx, chosen.cleanCoords, auditWithinKm);
         const checkedKm = auditWithinKm && auditWithinKm > 0 ? Math.min(auditWithinKm, chosen.distKm) : chosen.distKm;
+        if (activity === 'run') {
+          parkingM = parkingLotMetres(ctx, chosen.cleanCoords, auditWithinKm);
+          majorRoadShare = Math.min(1, majorRoadMetres(ctx, chosen.cleanCoords, auditWithinKm) / Math.max(1, checkedKm * 1000));
+          highwayM = highwayRoadMetres(ctx, chosen.cleanCoords, auditWithinKm);
+        }
         // Road bike: only busy roads WITHOUT a bike lane / track count against the route
         busyRoadShare = Math.min(
           1,
@@ -1744,6 +1761,8 @@ export async function fetchRealRoadPath(
         parkingM,
         busyRoadShare,
         softUnpavedM,
+        majorRoadShare,
+        highwayM,
         hasProhibitedRamps: chosen.hasProhibitedRamps || audit.hasProhibitedRamps,
         hasAirportProximity: chosen.hasAirportProximity,
         hasHighSpeedRoad: audit.hasHighSpeedRoad,
@@ -2168,7 +2187,10 @@ export function buildGreenwayTraversalWaypoints(
   // park path next to the pin. Repeat clicks take the 2nd / 3rd best greenway.
   const groups = new Map<string, { nodes: CorridorNode[]; lenKm: number; entry: CorridorNode; dKm: number }>();
   for (const c of gwNodes) {
-    const key = c.name ? c.name.trim().toLowerCase() : `way:${c.wayId}`;
+    // "Boise Greenbelt" and "Boise River Greenbelt" are the same greenbelt (it's mapped under
+    // several names): any "...greenbelt" name joins one group
+    const nm = (c.name || '').trim().toLowerCase();
+    const key = !nm ? `way:${c.wayId}` : /greenbelt/.test(nm) ? 'greenbelt' : nm;
     const dKm = calculateDistanceMeters([start.lat, start.lng], [c.lat, c.lng]) / 1000;
     const g = groups.get(key);
     if (!g) groups.set(key, { nodes: [c], lenKm: (c.lengthM ?? 0) / 1000, entry: c, dKm });
@@ -2187,7 +2209,10 @@ export function buildGreenwayTraversalWaypoints(
     Math.min(g.lenKm, targetDistanceKm) / (1 + g.dKm * 0.7);
   reachable.sort((a, b) => groupScore(b) - groupScore(a));
   const substantial = reachable.filter((g) => g.lenKm >= 0.8);
-  const pool = substantial.length > 0 ? substantial : reachable;
+  const pool0 = substantial.length > 0 ? substantial : reachable;
+  // Repeat clicks only rotate to greenways that are nearly as good. A short named path half as good
+  // as the greenbelt doesn't get a turn: the next click varies the direction along the greenbelt.
+  const pool = pool0.filter((g) => groupScore(g) >= groupScore(pool0[0]) * 0.5);
   const chosen = pool[variantIndex % Math.min(3, pool.length)];
   gwNodes = chosen.nodes;
   const entryNode = chosen.entry;
@@ -2603,6 +2628,8 @@ export interface RouteCandidate {
   unprotectedCrossings: number;
   /** Road bike: possible dirt from speed alone (tag check unavailable). Ranked down, not rejected. */
   suspectUnpaved: boolean;
+  /** Run: of the unprotected crossings, how many are the greenway's own trail crossings. */
+  greenwayCrossings?: number;
   /** Run: metres through parking lots / drive-throughs. */
   parkingM: number;
   /** Run / road bike: share of the route along busy roads (0–1). */
@@ -2611,6 +2638,10 @@ export interface RouteCandidate {
   greenShare: number;
   /** Road bike: metres on untagged paths that might be unpaved. */
   softUnpavedM: number;
+  /** Run: share of the route along trunk / primary or 4+ lane roads (0–1). */
+  majorRoadShare: number;
+  /** Run: metres along freeways / expressways / their ramps. */
+  highwayM: number;
   /** Waypoints this candidate was routed through (used to re-route via protected crossings). */
   waypoints?: [number, number][];
 }
@@ -2644,6 +2675,8 @@ export function buildRouteCandidate(
   greenSegments?: TrailSegment[]
 ): RouteCandidate {
   const dist = calculateTotalDistanceKm(coords);
+  const unprotected =
+    res.crossingsVerified ?? (res.audit && !res.audit.auditFailed) ? res.safeCrossings.filter(isUnprotectedCrossing) : [];
   const knownUnpaved = isRoadCyclingActivity(activity) && res.hasUnpavedTrail;
   let trailShare = candidateTrailShare(activity, res.audit);
   // Tag check unavailable? Measure trail use from the trail geometry we already downloaded.
@@ -2668,17 +2701,41 @@ export function buildRouteCandidate(
     parkingM: res.parkingM ?? 0,
     busyRoadShare: res.busyRoadShare ?? 0,
     softUnpavedM: res.softUnpavedM ?? 0,
+    majorRoadShare: res.majorRoadShare ?? 0,
+    highwayM: res.highwayM ?? 0,
     greenShare: greenSegments && greenSegments.length > 0 ? estimateTrailShareFromSegments(coords, greenSegments) : 0,
-    unprotectedCrossings:
-      res.crossingsVerified ?? (res.audit && !res.audit.auditFailed)
-        ? res.safeCrossings.filter(isUnprotectedCrossing).length
+    unprotectedCrossings: unprotected.length,
+    greenwayCrossings:
+      activity === 'run' && greenSegments && greenSegments.length > 0
+        ? unprotected.filter((x) => isPointOnSegments([x.lat, x.lng], greenSegments, 25)).length
         : 0,
     waypoints,
   };
 }
 
+/** True when a point lies within maxDistM of any of the segments. */
+function isPointOnSegments(p: [number, number], segs: TrailSegment[], maxDistM: number): boolean {
+  const padLat = maxDistM / 111000;
+  const padLng = padLat / Math.max(0.2, Math.cos((p[0] * Math.PI) / 180));
+  for (const s of segs) {
+    if (
+      p[0] < Math.min(s.a[0], s.b[0]) - padLat ||
+      p[0] > Math.max(s.a[0], s.b[0]) + padLat ||
+      p[1] < Math.min(s.a[1], s.b[1]) - padLng ||
+      p[1] > Math.max(s.a[1], s.b[1]) + padLng
+    ) {
+      continue;
+    }
+    if (calculateDistanceMeters(p, closestPointOnSegment(p, s.a, s.b)) <= maxDistM) return true;
+  }
+  return false;
+}
+
 /** No traffic light / all-way stop: plain uncontrolled crossings AND marked crosswalks. */
 export const isUnprotectedCrossing = (c: { type: string }) => c.type === 'uncontrolled' || c.type === 'marked_crossing';
+
+/** A run counts as a greenway route from this share of greenway / greenbelt on. */
+const RUN_GREENWAY_PREFERRED_SHARE = 0.2;
 
 /** Each unprotected busy-road crossing on a RUN costs as much as being 30% off the distance. */
 const RUN_UNPROTECTED_CROSSING_PENALTY = 0.3;
@@ -2699,10 +2756,14 @@ export function scoreRouteCandidate(
   if (isRoadCyclingActivity(activity) && c.audit?.auditFailed) score += 0.05; // prefer verified-paved
   if (c.suspectUnpaved) score += 0.3;
   if (activity === 'run') {
-    score += c.unprotectedCrossings * RUN_UNPROTECTED_CROSSING_PENALTY;
+    // The greenway's own designed trail crossings cost less than a street route's random crossings
+    const onGreen = Math.min(c.greenwayCrossings ?? 0, c.unprotectedCrossings);
+    score += (c.unprotectedCrossings - onGreen) * RUN_UNPROTECTED_CROSSING_PENALTY + onGreen * 0.1;
     if (c.parkingM >= 30) score += 0.25 + c.parkingM / 1000; // parking lots / drive-throughs
-    score += c.busyRoadShare * 0.8; // running beside 4-lane roads
-    score += (1 - c.greenShare) * 0.5; // greenways / greenbelts preferred
+    score += c.busyRoadShare * 0.8; // running beside busy roads
+    score += c.majorRoadShare * 0.8; // 4+ lane arterials (on top of the busy-road share)
+    score += (c.highwayM / 1000) * 4; // freeways / expressways / ramps: effectively never
+    score += (1 - c.greenShare) * 0.9; // greenbelts first (stronger than road bike: runners always prefer them)
   } else if (isRoadCyclingActivity(activity)) {
     score += c.busyRoadShare * 0.9; // busy streets with no bike lane
     score += (1 - c.greenShare) * 0.45; // greenbelts, bike paths & bike-lane roads
@@ -2727,7 +2788,24 @@ export function pickBestRouteCandidate(
   }
   if (pool.length === 0) return null;
   const safe = pool.filter((c) => c.safe);
-  const use = safe.length > 0 ? safe : pool;
+  let use = safe.length > 0 ? safe : pool;
+  // Run: greenbelt adherence (same idea as road bike's focus). A greenway route that is clean
+  // (no freeway / ramp, no extra unprotected crossings, little arterial running) and on distance
+  // beats any street route; scoring then only ranks the greenway routes against each other.
+  if (activity === 'run') {
+    const minUnprotected = Math.min(...use.map((c) => c.unprotectedCrossings));
+    const offGreen = (c: RouteCandidate) => c.unprotectedCrossings - Math.min(c.greenwayCrossings ?? 0, c.unprotectedCrossings);
+    const green = use.filter(
+      (c) =>
+        c.greenShare >= RUN_GREENWAY_PREFERRED_SHARE &&
+        c.highwayM <= 40 &&
+        c.majorRoadShare <= 0.25 &&
+        c.parkingM < 30 &&
+        offGreen(c) <= minUnprotected &&
+        c.diffKm / Math.max(0.1, targetDistanceKm) <= toleranceMargin
+    );
+    if (green.length > 0) use = green;
+  }
   let best = use[0];
   let bestScore = scoreRouteCandidate(best, activity, targetDistanceKm, toleranceMargin);
   for (const c of use.slice(1)) {
@@ -2751,7 +2829,7 @@ export function isCandidateGoodEnough(
   if (c.diffKm / Math.max(0.1, targetDistanceKm) > toleranceMargin) return false;
   if (isTrailActivityType(activity) && c.trailShare < 0.5) return false;
   if (activity === 'run' && c.unprotectedCrossings > 0) return false;
-  if (activity === 'run' && (c.parkingM >= 30 || c.busyRoadShare > 0.3)) return false;
+  if (activity === 'run' && (c.parkingM >= 30 || c.busyRoadShare > 0.3 || c.majorRoadShare > 0.15 || c.highwayM > 40)) return false;
   if (isRoadCyclingActivity(activity) && (c.busyRoadShare > 0.2 || c.softUnpavedM > 300)) return false;
   if (c.suspectUnpaved) return false; // keep looking for a cleaner road-bike loop
   return true;
@@ -3576,7 +3654,10 @@ export async function generateRoadOutAndBackRoute(
       // Run: reach the greenway through signalized crossings when the direct way crosses a busy
       // road unprotected (same detour as the street passes)
       if (activity === 'run' && outResult?.crossingsVerified && budget.used < budget.maxCalls) {
-        const unprotected = outResult.safeCrossings.filter(isUnprotectedCrossing);
+        // The greenway's own trail crossings stay: detouring to a signal would leave the greenway
+        const offGreenway = (xs: SafeCrossing[]) =>
+          xs.filter(isUnprotectedCrossing).filter((x) => !greenSegments || !isPointOnSegments([x.lat, x.lng], greenSegments, 25));
+        const unprotected = offGreenway(outResult.safeCrossings);
         const vias = pickProtectedCrossingVias(outResult.coordinates, unprotected, safeCrossingNodes);
         if (vias.length > 0) {
           budget.onStatus?.('Re-routing through signalized crossings…');
@@ -3598,7 +3679,7 @@ export async function generateRoadOutAndBackRoute(
             viaRes.coordinates.length >= 2 &&
             !viaRes.hasProhibitedRamps &&
             viaRes.crossingsVerified &&
-            viaRes.safeCrossings.filter(isUnprotectedCrossing).length < unprotected.length
+            offGreenway(viaRes.safeCrossings).length < unprotected.length
           ) {
             outResult = viaRes;
           }

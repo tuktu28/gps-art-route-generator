@@ -1,6 +1,6 @@
 import { SafeCrossing } from '../types/route';
 import { postpassEnvelope, postpassToOverpassElements, queryPostpass } from './net/postpass';
-import { isBusyRoadForCrossing, isTrueTrafficSignal, SafeCrossingNode } from './roadPolicy';
+import { isBusyRoadForCrossing, isHighwayClassRoad, isMajorRoadForRunning, isTrueTrafficSignal, SafeCrossingNode } from './roadPolicy';
 import {
   buildUnpavedIndex as buildLineIndex,
   findUnpavedAlongRoute as alongRoute,
@@ -25,6 +25,10 @@ export interface AreaContext {
   busy: LineIndex;
   /** Busy roads with NO bike lane / track (what road bikes should avoid). */
   busyNoBikeLane: LineIndex;
+  /** Highways, ramps, trunk / primary roads and 4+ lane roads (runs never run along these). */
+  major: LineIndex;
+  /** Freeways, expressways and their ramps only. */
+  highway: LineIndex;
   /** Marked crosswalks without signals (shown blue; still unprotected for runs). */
   marked: { lat: number; lng: number; name?: string }[];
   service: LineIndex;
@@ -39,7 +43,7 @@ export function buildAreaContextSql(center: { lat: number; lng: number }, radius
   return `SELECT * FROM (
   SELECT 'busy' AS kind, osm_type, osm_id, ${lineTags} AS tags, ${simp} AS geom FROM postpass_line
   WHERE geom && ${env} AND (
-    tags->>'highway' IN ('trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link')
+    tags->>'highway' IN ('motorway','motorway_link','trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link')
     OR (tags->>'highway' IN ('residential','unclassified','road') AND (tags ? 'lanes' OR tags ? 'maxspeed')))
   UNION ALL
   SELECT 'service' AS kind, osm_type, osm_id, ${lineTags} AS tags, ${simp} AS geom FROM postpass_line
@@ -77,7 +81,7 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
   const marked: { lat: number; lng: number; name?: string }[] = [];
   for (const raw of elements) {
     const el = { ...raw, tags: clean(raw.tags) };
-    if (el.kind === 'busy' && isBusyRoadForCrossing(el.tags)) busy.push(el);
+    if (el.kind === 'busy' && (isBusyRoadForCrossing(el.tags) || isMajorRoadForRunning(el.tags))) busy.push(el);
     else if (el.kind === 'service') service.push(el);
     else if (el.kind === 'grade') grade.push(el);
     else if (el.kind === 'signal' && el.type === 'node') {
@@ -92,6 +96,8 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
     bbox,
     busy: buildLineIndex(busy, bbox),
     busyNoBikeLane: buildLineIndex(busy.filter((el) => !hasBikeLane(el.tags)), bbox),
+    major: buildLineIndex(busy.filter((el) => isMajorRoadForRunning(el.tags)), bbox),
+    highway: buildLineIndex(busy.filter((el) => isHighwayClassRoad(el.tags)), bbox),
     marked,
     service: buildLineIndex(service, bbox),
     grade: buildLineIndex(grade, bbox),
@@ -137,6 +143,7 @@ export function detectCrossingsGeometric(ctx: AreaContext, coords: Pt[], withinK
     for (const s of segmentsNear(ctx.busy, a, b)) {
       const t = s.tags || {};
       if ((t.bridge && t.bridge !== 'no') || (t.tunnel && t.tunnel !== 'no')) continue;
+      if (t.highway === 'motorway') continue; // never crossed at grade (the route must use a bridge / underpass)
       const [px, py] = toXY(a, s.a);
       const [qx, qy] = toXY(a, s.b);
       const sx = qx - px;
@@ -193,6 +200,16 @@ export function detectCrossingsGeometric(ctx: AreaContext, coords: Pt[], withinK
     }
   }
   return out;
+}
+
+/** Metres of the route running along a highway, ramp, trunk / primary road or 4+ lane road. */
+export function majorRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number): number {
+  return alongRoute(ctx.major, coords, { maxDistM: 18, maxAngleDeg: 20, minRunM: 60, withinKm }).totalM;
+}
+
+/** Metres of the route along a freeway / expressway or one of its ramps. */
+export function highwayRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number): number {
+  return alongRoute(ctx.highway, coords, { maxDistM: 22, maxAngleDeg: 25, minRunM: 40, withinKm }).totalM;
 }
 
 /** Metres of the route spent in parking-lot aisles / drive-throughs. */

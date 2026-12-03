@@ -258,7 +258,8 @@ export function isWayAllowedForActivity(
  */
 export function isBusyRoadForCrossing(tags: Record<string, string> = {}): boolean {
   const hwy = (tags.highway || '').toLowerCase();
-  if (/^(trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link)$/.test(hwy)) {
+  // Highway on/off ramps count too: crossing one on foot is never safe without a signal
+  if (/^(motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link)$/.test(hwy)) {
     return true;
   }
   if (!/^(residential|unclassified|road)$/.test(hwy)) return false;
@@ -266,6 +267,22 @@ export function isBusyRoadForCrossing(tags: Record<string, string> = {}): boolea
   if (mph !== null && mph >= 30) return true; // 30 mph+ streets
   const lanes = parseInt(tags.lanes || '', 10);
   return Number.isFinite(lanes) && lanes >= 3; // 3+ lanes (e.g. 2 + turn lane)
+}
+
+/**
+ * Roads a runner should not run ALONG at all (even on a sidewalk): highways and their ramps,
+ * trunk / primary arterials, and any road with 4+ lanes.
+ */
+export function isMajorRoadForRunning(tags: Record<string, string> = {}): boolean {
+  const hwy = (tags.highway || '').toLowerCase();
+  if (/^(motorway|motorway_link|trunk|trunk_link|primary|primary_link)$/.test(hwy)) return true;
+  const lanes = parseInt(tags.lanes || '', 10);
+  return Number.isFinite(lanes) && lanes >= 4;
+}
+
+/** Freeways, expressways and their on/off ramps: never a running route, not even on a shoulder. */
+export function isHighwayClassRoad(tags: Record<string, string> = {}): boolean {
+  return /^(motorway|motorway_link|trunk|trunk_link)$/.test((tags.highway || '').toLowerCase());
 }
 
 /** Signal / all-way-stop type from a node's own OSM tags, or null when it isn't protected. */
