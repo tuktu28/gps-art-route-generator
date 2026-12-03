@@ -12,6 +12,18 @@ import { throttledFetch } from './throttle';
 export const POSTPASS_URL = 'https://postpass.geofabrik.de/api/0.2/interpreter';
 
 let lastWarnAt = 0;
+
+// After a timeout / network failure, skip Postpass for a minute instead of making every step of
+// route generation wait for it again (the live log showed repeated 12–15 s timeouts).
+const POSTPASS_OUTAGE_MS = 60 * 1000;
+let postpassDownUntil = 0;
+export function resetPostpassForTests(): void {
+  postpassDownUntil = 0;
+  lastWarnAt = 0;
+}
+export function isPostpassInOutage(): boolean {
+  return Date.now() < postpassDownUntil;
+}
 function warn(reason: string): void {
   const now = Date.now();
   if (now - lastWarnAt < 15000) return;
@@ -24,12 +36,13 @@ export async function queryPostpass(
   sql: string,
   options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ): Promise<{ type: string; features: any[] } | null> {
+  if (isPostpassInOutage()) return null;
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, options.timeoutMs ?? 12000);
+  }, options.timeoutMs ?? 10000);
   const onAbort = () => controller.abort();
   options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -46,6 +59,7 @@ export async function queryPostpass(
     );
     if (!res.ok) {
       warn(`HTTP ${res.status}`);
+      if (res.status >= 500 || res.status === 429) postpassDownUntil = Date.now() + POSTPASS_OUTAGE_MS;
       return null;
     }
     const data = await res.json();
@@ -55,7 +69,10 @@ export async function queryPostpass(
     }
     return data;
   } catch {
-    if (!options.signal?.aborted) warn(timedOut ? 'timed out' : 'blocked or unreachable from this browser');
+    if (!options.signal?.aborted) {
+      warn(timedOut ? 'timed out (skipping Postpass for 60 s)' : 'blocked or unreachable from this browser');
+      postpassDownUntil = Date.now() + POSTPASS_OUTAGE_MS;
+    }
     return null;
   } finally {
     clearTimeout(timer);
@@ -165,7 +182,7 @@ const PAVED_SURFACES =
  * Road bike: every way in the area that is (or is probably) NOT paved — tagged unpaved surface,
  * paths / tracks / bridleways without a paved surface, graded tracks, or very bad smoothness.
  */
-export function buildPostpassUnpavedSql(center: { lat: number; lng: number }, radiusKm: number, limit = 12000): string {
+export function buildPostpassUnpavedSql(center: { lat: number; lng: number }, radiusKm: number, limit = 8000): string {
   const env = postpassEnvelope(center, radiusKm);
   return `SELECT osm_type, osm_id, jsonb_build_object('highway', tags->>'highway', 'surface', tags->>'surface', 'name', tags->>'name',
     'bicycle', tags->>'bicycle', 'tracktype', tags->>'tracktype', 'smoothness', tags->>'smoothness',
