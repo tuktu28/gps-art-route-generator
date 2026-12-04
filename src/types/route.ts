@@ -1,5 +1,5 @@
 export type ActivityType = 'run' | 'road_bike' | 'mountain_bike' | 'bike' | 'hike';
-export type RouteType = 'loop' | 'out_and_back' | 'gps_art';
+export type RouteType = 'loop' | 'out_and_back' | 'gps_art' | 'point_to_point';
 export type DistanceUnit = 'km' | 'mi';
 export type ElevationPreference = 'flat' | 'moderate' | 'hilly';
 
@@ -69,6 +69,9 @@ export interface GeneratedRoute {
   createdAt: string;
   startingAddress: string;
   startLocation?: LatLng;
+  /** Point to Point: where the route finishes. */
+  endLocation?: LatLng;
+  endingAddress?: string;
 }
 
 export interface PhotonFeature {
