@@ -37,7 +37,7 @@ export const MasterGuideModal: React.FC<MasterGuideModalProps> = ({ isOpen, onCl
       iconColor: 'text-[#2D4F3E] dark:text-[#7EB89B]',
       bgColor: 'bg-[#2D4F3E]/10 dark:bg-[#3D6B56]/20',
       description:
-        'Choose Run (parks & greenways via quiet roads), Road Bike (bike lanes & paved greenways), Mountain Bike (roads to bike trails, then trails), or Hike. Select Loop, Out & Back, or GPS Art.',
+        'Choose Run (parks & greenways via quiet roads), Road Bike (bike lanes & paved greenways), Mountain Bike (roads to bike trails, then trails), or Hike. Select Loop, Out & Back, Point to Point (pick a start and an end point by search, hotspot chip, or map click), or GPS Art.',
     },
     {
       step: '03',

@@ -42,7 +42,12 @@ interface MapProps {
   unit?: 'mi' | 'km';
   hoveredElevationPoint: ElevationPoint | null;
   onMapClick?: (latLng: LatLng) => void;
+  /** Dragging the start pin (defaults to onMapClick). */
+  onStartDrag?: (latLng: LatLng) => void;
   selectedLocation: LatLng;
+  /** Point to Point: the finish pin (draggable). */
+  endLocation?: LatLng | null;
+  onEndDrag?: (latLng: LatLng) => void;
   isDarkMode?: boolean;
 }
 
@@ -147,10 +152,19 @@ export const Map: React.FC<MapProps> = ({
   route,
   hoveredElevationPoint,
   onMapClick,
+  onStartDrag,
   selectedLocation,
+  endLocation = null,
+  onEndDrag,
   isDarkMode = false,
   unit = 'mi',
 }) => {
+  // Latest handlers (the map's click listener is bound once)
+  const handlersRef = useRef({ onMapClick, onStartDrag, onEndDrag });
+  handlersRef.current = { onMapClick, onStartDrag, onEndDrag };
+  const endPinRef = useRef<L.Marker | null>(null);
+  const endLocRef = useRef<LatLng | null>(endLocation);
+  endLocRef.current = endLocation;
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
   const tileLayerRef = useRef<L.TileLayer | null>(null);
@@ -242,9 +256,7 @@ export const Map: React.FC<MapProps> = ({
 
     // Handle Map Click for Location Selection
     map.on('click', (e: L.LeafletMouseEvent) => {
-      if (onMapClick) {
-        onMapClick({ lat: e.latlng.lat, lng: e.latlng.lng });
-      }
+      handlersRef.current.onMapClick?.({ lat: e.latlng.lat, lng: e.latlng.lng });
     });
 
     return () => {
@@ -304,18 +316,69 @@ export const Map: React.FC<MapProps> = ({
 
     marker.on('dragend', (e) => {
       const newPos = (e.target as L.Marker).getLatLng();
-      if (onMapClick) {
-        onMapClick({ lat: newPos.lat, lng: newPos.lng });
-      }
+      const h = handlersRef.current;
+      (h.onStartDrag ?? h.onMapClick)?.({ lat: newPos.lat, lng: newPos.lng });
     });
 
     clickMarkerRef.current = marker;
 
-    // Pan map to new selected location smoothly
-    map.flyTo([selectedLocation.lat, selectedLocation.lng], Math.max(map.getZoom(), 14), {
-      duration: 0.8,
+    // Pan map to new selected location smoothly (Point to Point: keep both points in view)
+    const end = endLocRef.current;
+    if (end) {
+      map.flyToBounds(
+        L.latLngBounds([
+          [selectedLocation.lat, selectedLocation.lng],
+          [end.lat, end.lng],
+        ]).pad(0.25),
+        { duration: 0.8, maxZoom: 15 }
+      );
+    } else {
+      map.flyTo([selectedLocation.lat, selectedLocation.lng], Math.max(map.getZoom(), 14), {
+        duration: 0.8,
+      });
+    }
+  }, [selectedLocation]);
+
+  // Point to Point finish pin (draggable); fit both points in view when it moves
+  useEffect(() => {
+    if (!mapInstanceRef.current) return;
+    const map = mapInstanceRef.current;
+    if (endPinRef.current) {
+      map.removeLayer(endPinRef.current);
+      endPinRef.current = null;
+    }
+    if (!endLocation) return;
+    const icon = L.divIcon({
+      className: 'custom-end-icon',
+      html: `
+        <div class="relative flex items-center justify-center cursor-pointer">
+          <div class="w-8 h-8 rounded-full bg-[#C86432] border-2 border-white dark:border-[#121614] flex items-center justify-center shadow-xl text-white">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/></svg>
+          </div>
+        </div>`,
+      iconSize: [40, 40],
+      iconAnchor: [20, 20],
     });
-  }, [selectedLocation, onMapClick]);
+    const pin = L.marker([endLocation.lat, endLocation.lng], { icon, draggable: true, zIndexOffset: 1000 }).addTo(map);
+    pin.bindPopup(
+      `<div class="p-1.5 font-sans">
+        <b class="text-xs font-semibold text-[#C86432]">End Point</b>
+        <p class="text-[11px] text-stone-600 dark:text-stone-300 mt-0.5">Drag to move the finish</p>
+        <div class="mt-1 text-[10px] font-mono text-stone-500">${endLocation.lat.toFixed(4)}, ${endLocation.lng.toFixed(4)}</div>
+      </div>`
+    );
+    pin.on('dragend', (e) => {
+      const p = (e.target as L.Marker).getLatLng();
+      handlersRef.current.onEndDrag?.({ lat: p.lat, lng: p.lng });
+    });
+    endPinRef.current = pin;
+    const bounds = L.latLngBounds([
+      [selectedLocation.lat, selectedLocation.lng],
+      [endLocation.lat, endLocation.lng],
+    ]);
+    map.flyToBounds(bounds.pad(0.25), { duration: 0.8, maxZoom: 15 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [endLocation?.lat, endLocation?.lng]);
 
   // Update Route Polyline and Markers
   useEffect(() => {

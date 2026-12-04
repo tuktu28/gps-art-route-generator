@@ -17,9 +17,11 @@ import {
 import { distanceFromTimeGoalKm, KM_PER_MI } from '../lib/paceGoal';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Bike,
   Clock,
   Compass,
+  Flag,
   Footprints,
   Info,
   Loader2,
@@ -47,6 +49,8 @@ interface RouteFormProps {
     gpsArtText?: string;
     unit: DistanceUnit;
     userPaceSecPerKm?: number;
+    endLocation?: LatLng;
+    endingAddress?: string;
   }) => Promise<void>;
   isLoading: boolean;
   loadingStatus?: string;
@@ -54,6 +58,13 @@ interface RouteFormProps {
   onLocationChange: (loc: LatLng, address: string) => void;
   unit: DistanceUnit;
   onUnitChange: (unit: DistanceUnit) => void;
+  /** Point to Point plumbing (the finish point lives in App so the map can show / set it). */
+  onRouteTypeChange?: (routeType: RouteType) => void;
+  endLocation?: LatLng | null;
+  endAddress?: string;
+  onEndLocationChange?: (loc: LatLng | null, address: string) => void;
+  pickTarget?: 'start' | 'end';
+  onPickTargetChange?: (target: 'start' | 'end') => void;
 }
 
 const PRESET_CITIES = [
@@ -154,6 +165,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   onLocationChange,
   unit,
   onUnitChange,
+  onRouteTypeChange,
+  endLocation = null,
+  endAddress = '',
+  onEndLocationChange,
+  pickTarget = 'start',
+  onPickTargetChange,
 }) => {
   // Form States
   // Starts on Central Park (map + default start) but the search box itself is empty
@@ -188,6 +205,109 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const searchDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
 
+  // Point to Point: finish search box + whether the distance stretches the route
+  const isP2P = routeType === 'point_to_point';
+  const [endQuery, setEndQuery] = useState<string>('');
+  const [endResults, setEndResults] = useState<PhotonFeature[]>([]);
+  const [endSearching, setEndSearching] = useState<boolean>(false);
+  const [showEndDropdown, setShowEndDropdown] = useState<boolean>(false);
+  const endDebounceRef = useRef<NodeJS.Timeout | null>(null);
+  const endContainerRef = useRef<HTMLDivElement>(null);
+  const [p2pStretch, setP2pStretch] = useState<boolean>(false);
+
+  useEffect(() => {
+    onRouteTypeChange?.(routeType);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeType]);
+
+  // Finish set from the map (click / drag): show it in the End box
+  useEffect(() => {
+    if (endAddress.startsWith('Pin (')) setEndQuery(endAddress);
+  }, [endAddress]);
+
+  useEffect(() => {
+    const close = (event: MouseEvent) => {
+      if (endContainerRef.current && !endContainerRef.current.contains(event.target as Node)) {
+        setShowEndDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, []);
+
+  const setEnd = (loc: LatLng, label: string) => {
+    onEndLocationChange?.(loc, label);
+  };
+
+  // Same Photon search as the start box, biased toward the start so "Downtown" finds the nearby one
+  const handleEndInputChange = (val: string) => {
+    setEndQuery(val);
+    onPickTargetChange?.('end');
+    if (endDebounceRef.current) clearTimeout(endDebounceRef.current);
+    const trimmed = val.trim();
+    if (trimmed.length < 3) {
+      setEndResults([]);
+      setShowEndDropdown(false);
+      return;
+    }
+    const bias = `&lat=${selectedLocation.lat.toFixed(3)}&lon=${selectedLocation.lng.toFixed(3)}`;
+    const cacheKey = `${trimmed.toLowerCase()}|${selectedLocation.lat.toFixed(2)},${selectedLocation.lng.toFixed(2)}`;
+    const apply = (features: PhotonFeature[]) => {
+      setEndResults(features);
+      setShowEndDropdown(true);
+      if (features.length > 0) {
+        const [lng, lat] = features[0].geometry.coordinates;
+        if (Number.isFinite(lat) && Number.isFinite(lng)) setEnd({ lat, lng }, formatPhotonAddress(features[0]));
+      }
+    };
+    if (photonSessionCache.has(cacheKey)) {
+      apply(photonSessionCache.get(cacheKey)!);
+      return;
+    }
+    setEndSearching(true);
+    endDebounceRef.current = setTimeout(async () => {
+      try {
+        const response = await throttledFetch(
+          `https://photon.komoot.io/api/?q=${encodeURIComponent(trimmed)}&limit=5${bias}`,
+          {},
+          1000,
+          1
+        );
+        if (response.ok) {
+          const data = await response.json();
+          const features: PhotonFeature[] = Array.isArray(data?.features) ? data.features : [];
+          photonSessionCache.set(cacheKey, features);
+          apply(features);
+        }
+      } catch (err) {
+        console.error('Geocoding error:', err);
+      } finally {
+        setEndSearching(false);
+      }
+    }, 450);
+  };
+
+  const handleSelectEndResult = (feature: PhotonFeature) => {
+    const [lng, lat] = feature.geometry.coordinates;
+    const formatted = formatPhotonAddress(feature);
+    setEnd({ lat, lng }, formatted);
+    setEndQuery(formatted);
+    setShowEndDropdown(false);
+  };
+
+  const handleSwapPoints = () => {
+    if (!endLocation) return;
+    const oldStart = { ...selectedLocation };
+    const oldStartLabel =
+      addressQuery.trim() || `Pin (${selectedLocation.lat.toFixed(4)}, ${selectedLocation.lng.toFixed(4)})`;
+    const oldEndLabel = endQuery.trim() || endAddress || `Pin (${endLocation.lat.toFixed(4)}, ${endLocation.lng.toFixed(4)})`;
+    skipHotspotRefreshRef.current = true;
+    onLocationChange({ ...endLocation }, oldEndLabel);
+    setAddressQuery(oldEndLabel);
+    setEnd(oldStart, oldStartLabel);
+    setEndQuery(oldStartLabel);
+  };
+
   // Close dropdown on click outside
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -202,7 +322,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   // Sync address if selectedLocation is changed externally (e.g. via map click)
   useEffect(() => {
     // When location updates without an explicit addressQuery match
-    if (addressQuery.startsWith('Pin (') || addressQuery.startsWith('GPS (')) {
+    // (Point to Point: an empty Start box also shows the pin, so both points are visible)
+    if (addressQuery.startsWith('Pin (') || addressQuery.startsWith('GPS (') || (isP2P && !addressQuery.trim())) {
       setAddressQuery(`Pin (${selectedLocation.lat.toFixed(4)}, ${selectedLocation.lng.toFixed(4)})`);
     }
   }, [selectedLocation]);
@@ -289,13 +410,21 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   };
 
   const handleSelectHotspot = (spot: Hotspot) => {
+    const label = areaLabel && !spot.name.includes(areaLabel) ? `${spot.name}, ${areaLabel}` : spot.name;
+    // Point to Point: the chip fills whichever point is active
+    if (isP2P && pickTarget === 'end') {
+      setEnd({ lat: spot.lat, lng: spot.lng }, label);
+      setEndQuery(label);
+      setShowEndDropdown(false);
+      return;
+    }
     // Picking a hotspot moves the pin inside the same area: keep the current list
     skipHotspotRefreshRef.current = true;
-    const label = areaLabel && !spot.name.includes(areaLabel) ? `${spot.name}, ${areaLabel}` : spot.name;
     onLocationChange({ lat: spot.lat, lng: spot.lng }, label);
     setAddressQuery(label);
     setShowDropdown(false);
     setGeoError(null);
+    if (isP2P && !endLocation) onPickTargetChange?.('end');
   };
 
   // Refresh hotspots when the start moves to a new area (search, GPS, or a far map click)
@@ -409,7 +538,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (timeGoalError) return;
+    if (isP2P && !endLocation) return;
+    if (timeGoalError && !(isP2P && !p2pStretch)) return;
     const distanceInKm =
       goalMode === 'time' ? timeGoalDistanceKm : unit === 'km' ? distanceValue : distanceValue * KM_PER_MI;
 
@@ -421,15 +551,21 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         ? DEFAULT_START.name
         : `Pin (${selectedLocation.lat.toFixed(4)}, ${selectedLocation.lng.toFixed(4)})`);
 
+    const p2pDirect = isP2P && !p2pStretch;
     await onGenerate({
       startLocation: selectedLocation,
       startingAddress,
       activity,
       routeType,
-      targetDistanceKm: distanceInKm,
+      // Point to Point with no distance: 0 = the direct (safest / greenest) way
+      targetDistanceKm: p2pDirect ? 0 : distanceInKm,
       gpsArtText: routeType === 'gps_art' ? gpsArtText : undefined,
       unit,
-      userPaceSecPerKm: goalMode === 'time' ? currentPaceSecPerKm : undefined,
+      userPaceSecPerKm: goalMode === 'time' && !p2pDirect ? currentPaceSecPerKm : undefined,
+      endLocation: isP2P && endLocation ? endLocation : undefined,
+      endingAddress: isP2P
+        ? endQuery.trim() || endAddress || (endLocation ? `Pin (${endLocation.lat.toFixed(4)}, ${endLocation.lng.toFixed(4)})` : undefined)
+        : undefined,
     });
   };
 
@@ -450,7 +586,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
         <label className="text-xs font-semibold text-stone-700 dark:text-stone-300 flex items-center justify-between">
           <span className="flex items-center gap-1.5">
             <MapPin className="w-3.5 h-3.5 text-[#C86432]" />
-            Starting Location
+            {isP2P ? 'Start Point' : 'Starting Location'}
+            {isP2P && pickTarget === 'start' && (
+              <span className="text-[9px] font-semibold uppercase tracking-wide px-1.5 py-px rounded bg-[#2D4F3E]/10 text-[#2D4F3E] dark:text-[#7EB89B]">
+                map click sets this
+              </span>
+            )}
           </span>
           <button
             type="button"
@@ -472,9 +613,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
             onKeyDown={handleKeyDown}
             onFocus={() => {
               if (searchResults.length > 0) setShowDropdown(true);
+              if (isP2P) onPickTargetChange?.('start');
             }}
             placeholder="Search address, park, or click on map..."
-            className="w-full pl-9 pr-8 py-2.5 rounded-xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] text-xs text-[#1E2A24] dark:text-[#E8EAE6] placeholder-stone-400 dark:placeholder-stone-500 focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76] focus:ring-1 focus:ring-[#2D4F3E] dark:focus:ring-[#5C8E76] transition-all shadow-sm"
+            className={`w-full pl-9 pr-8 py-2.5 rounded-xl bg-white dark:bg-[#19201D] border ${
+              isP2P && pickTarget === 'start' ? 'border-[#2D4F3E] dark:border-[#5C8E76]' : 'border-[#E5DFD3] dark:border-[#2E3C34]'
+            } text-xs text-[#1E2A24] dark:text-[#E8EAE6] placeholder-stone-400 dark:placeholder-stone-500 focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76] focus:ring-1 focus:ring-[#2D4F3E] dark:focus:ring-[#5C8E76] transition-all shadow-sm`}
           />
           <Search className="w-4 h-4 text-stone-400 dark:text-stone-500 absolute left-3 top-3 pointer-events-none" />
           {isSearching && (
@@ -488,13 +632,86 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           </div>
         )}
 
+        {/* Point to Point: End point (search, hotspot chip, or map click) */}
+        {isP2P && (
+          <div ref={endContainerRef} className="relative flex flex-col gap-1.5 pt-1">
+            <label className="text-xs font-semibold text-stone-700 dark:text-stone-300 flex items-center justify-between">
+              <span className="flex items-center gap-1.5">
+                <Flag className="w-3.5 h-3.5 text-[#C86432]" />
+                End Point
+                {pickTarget === 'end' && (
+                  <span className="text-[9px] font-semibold uppercase tracking-wide px-1.5 py-px rounded bg-[#C86432]/10 text-[#C86432]">
+                    map click sets this
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                id="swap-points-btn"
+                onClick={handleSwapPoints}
+                disabled={!endLocation}
+                title="Swap start and end"
+                className="text-[11px] text-[#2D4F3E] dark:text-[#7EB89B] hover:underline flex items-center gap-1 transition-colors cursor-pointer font-medium disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline"
+              >
+                <ArrowUpDown className="w-3 h-3" /> Swap
+              </button>
+            </label>
+            <div className="relative">
+              <input
+                type="text"
+                id="end-search-input"
+                value={endQuery}
+                title={endQuery}
+                onChange={(e) => handleEndInputChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && endResults.length > 0) {
+                    e.preventDefault();
+                    handleSelectEndResult(endResults[0]);
+                  }
+                }}
+                onFocus={() => {
+                  onPickTargetChange?.('end');
+                  setShowDropdown(false);
+                  if (endResults.length > 0) setShowEndDropdown(true);
+                }}
+                placeholder="Search, pick a hotspot, or click the map..."
+                className={`w-full pl-9 pr-8 py-2.5 rounded-xl bg-white dark:bg-[#19201D] border ${
+                  pickTarget === 'end' ? 'border-[#C86432]' : 'border-[#E5DFD3] dark:border-[#2E3C34]'
+                } text-xs text-[#1E2A24] dark:text-[#E8EAE6] placeholder-stone-400 dark:placeholder-stone-500 focus:outline-none focus:border-[#C86432] focus:ring-1 focus:ring-[#C86432] transition-all shadow-sm`}
+              />
+              <Flag className="w-4 h-4 text-stone-400 dark:text-stone-500 absolute left-3 top-3 pointer-events-none" />
+              {endSearching && (
+                <Loader2 className="w-3.5 h-3.5 text-[#C86432] animate-spin absolute right-3 top-3" />
+              )}
+            </div>
+            {showEndDropdown && endResults.length > 0 && (
+              <div className="absolute top-full mt-1 left-0 right-0 z-50 rounded-xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-xl p-1 backdrop-blur-lg flex flex-col gap-0.5 max-h-60 overflow-y-auto">
+                {endResults.map((feature, idx) => (
+                  <button
+                    key={`end_${feature.properties?.osm_id ?? idx}_${idx}`}
+                    type="button"
+                    onClick={() => handleSelectEndResult(feature)}
+                    className="w-full text-left px-3 py-2 rounded-lg text-xs text-stone-700 dark:text-stone-200 hover:bg-[#F4EFE6] dark:hover:bg-[#25302A] hover:text-[#C86432] transition-colors flex items-start gap-2 cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5 text-stone-400 shrink-0 mt-0.5" />
+                    <span className="truncate">{formatPhotonAddress(feature)}</span>
+                  </button>
+                ))}
+                <div className="px-3 py-1 border-t border-[#E5DFD3] dark:border-[#2E3C34] text-[10px] text-stone-400">
+                  Search via Photon · &copy; OpenStreetMap contributors
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Quick hotspots row */}
         <div className="flex flex-wrap items-center gap-1.5 py-1 min-w-0">
           <span
             className="text-[10px] text-stone-500 dark:text-stone-400 font-medium whitespace-nowrap"
             title={localHotspots && areaLabel ? `Popular spots near ${areaLabel}` : undefined}
           >
-            Hotspots:
+            {isP2P ? (pickTarget === 'end' ? 'Hotspots → End:' : 'Hotspots → Start:') : 'Hotspots:'}
           </span>
           {hotspotsLoading && (
             <Loader2 className="w-3 h-3 text-[#2D4F3E] dark:text-[#7EB89B] animate-spin shrink-0" />
@@ -643,11 +860,12 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       {/* 3. Route Type Selector */}
       <div className="flex flex-col gap-1.5">
         <label className="text-xs font-semibold text-stone-700 dark:text-stone-300">Route Geometry</label>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {(
             [
               { id: 'loop', label: 'Loop', icon: RefreshCw },
               { id: 'out_and_back', label: 'Out & Back', icon: Compass },
+              { id: 'point_to_point', label: 'Point to Point', icon: Flag },
               { id: 'gps_art', label: 'GPS Art', icon: Sparkles },
             ] as const
           ).map((item) => {
@@ -676,7 +894,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
                       : 'text-stone-400'
                   }`}
                 />
-                <span className="text-xs whitespace-nowrap">{item.label}</span>
+                <span className="text-xs text-center leading-tight">{item.label}</span>
               </button>
             );
           })}
@@ -755,6 +973,39 @@ export const RouteForm: React.FC<RouteFormProps> = ({
 
       {/* 5. Target Distance: Now shown for all route types */}
       <div className="flex flex-col gap-2.5 p-3.5 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-sm">
+        {isP2P && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center rounded-lg bg-[#F4EFE6] dark:bg-[#121614] p-0.5 border border-[#E5DFD3] dark:border-[#2E3C34] self-start">
+              <button
+                type="button"
+                id="p2p-direct-btn"
+                onClick={() => setP2pStretch(false)}
+                className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
+                  !p2pStretch ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+                }`}
+              >
+                Direct
+              </button>
+              <button
+                type="button"
+                id="p2p-stretch-btn"
+                onClick={() => setP2pStretch(true)}
+                className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
+                  p2pStretch ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+                }`}
+              >
+                Set a Distance
+              </button>
+            </div>
+            <p className="text-[11px] text-stone-600 dark:text-stone-300">
+              {p2pStretch
+                ? 'Adds a detour so the route between your points lands on this distance (it must be longer than the direct way).'
+                : 'The safest way between your points: greenways, trails and signalized crossings first, up to 30% longer than the shortest way.'}
+            </p>
+          </div>
+        )}
+        {(!isP2P || p2pStretch) && (
+        <>
         <div className="flex items-center justify-between">
           <div className="flex items-center rounded-lg bg-[#F4EFE6] dark:bg-[#121614] p-0.5 border border-[#E5DFD3] dark:border-[#2E3C34]">
             <button
@@ -962,11 +1213,13 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           </div>
           </>
           )}
+        </>
+        )}
         </div>
       </div>
 
       {/* Road Crossing Guidance Notice */}
-      {(routeType === 'loop' || routeType === 'out_and_back') && (
+      {(routeType === 'loop' || routeType === 'out_and_back' || routeType === 'point_to_point') && (
         <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
           <Shield className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
           <span>
@@ -979,7 +1232,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       <button
         type="submit"
         id="generate-route-submit-btn"
-        disabled={isLoading || !!timeGoalError}
+        disabled={isLoading || (isP2P ? !endLocation || (p2pStretch && !!timeGoalError) : !!timeGoalError)}
         className="w-full mt-auto pt-3.5 pb-3.5 px-4 rounded-xl bg-[#2D4F3E] hover:bg-[#233F31] active:bg-[#1C3328] text-white font-bold text-sm tracking-wide shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {isLoading ? (
@@ -991,7 +1244,13 @@ export const RouteForm: React.FC<RouteFormProps> = ({
           <>
             <Zap className="w-4 h-4 fill-white" />
             <span>
-              {routeType === 'gps_art' ? `Generate "${gpsArtText || 'RUN'}" GPS Art` : 'Generate Optimal Route'}
+              {routeType === 'gps_art'
+                ? `Generate "${gpsArtText || 'RUN'}" GPS Art`
+                : isP2P
+                ? endLocation
+                  ? 'Generate Point to Point Route'
+                  : 'Pick an End Point'
+                : 'Generate Optimal Route'}
             </span>
           </>
         )}
