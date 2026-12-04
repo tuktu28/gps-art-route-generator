@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ActivityType,
   DistanceUnit,
@@ -26,6 +26,13 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
+
+const ROUTE_TYPE_LABEL: Record<string, string> = {
+  loop: 'loop',
+  out_and_back: 'out & back',
+  gps_art: 'gps art',
+  point_to_point: 'point to point',
+};
 
 const DEFAULT_START_LOCATION: LatLng = {
   lat: 40.785091,
@@ -68,6 +75,12 @@ export default function App() {
   const [routeError, setRouteError] = useState<string | null>(null);
   const [unit, setUnit] = useState<DistanceUnit>('mi');
 
+  // Point to Point: finish point, and which point a map click sets
+  const [isPointToPoint, setIsPointToPoint] = useState<boolean>(false);
+  const [endLocation, setEndLocation] = useState<LatLng | null>(null);
+  const [endAddress, setEndAddress] = useState<string>('');
+  const [pickTarget, setPickTarget] = useState<'start' | 'end'>('start');
+
   // Elevation Hover Synchronization
   const [hoveredElevationPoint, setHoveredElevationPoint] = useState<ElevationPoint | null>(null);
 
@@ -84,6 +97,8 @@ export default function App() {
     gpsArtText?: string;
     unit: DistanceUnit;
     userPaceSecPerKm?: number;
+    endLocation?: LatLng;
+    endingAddress?: string;
   }) => {
     setIsLoading(true);
     setRouteError(null);
@@ -98,6 +113,8 @@ export default function App() {
         gpsArtText: params.gpsArtText,
         unit: params.unit,
         userPaceSecPerKm: params.userPaceSecPerKm,
+        endLocation: params.endLocation,
+        endingAddress: params.endingAddress,
         onStatus: (msg) => setLoadingStatus(msg),
       });
 
@@ -119,12 +136,29 @@ export default function App() {
     }
   };
 
-  // Handle map click to set start location
-  const handleMapClick = (latLng: LatLng) => {
+  // Handle map click: sets the start, or (Point to Point with "End" active) the finish
+  const setStartFromMap = (latLng: LatLng) => {
     setSelectedLocation(latLng);
     setSelectedAddress(`Pin Location (${latLng.lat.toFixed(4)}, ${latLng.lng.toFixed(4)})`);
     setRouteError(null);
   };
+  const setEndFromMap = (latLng: LatLng) => {
+    setEndLocation(latLng);
+    setEndAddress(`Pin (${latLng.lat.toFixed(4)}, ${latLng.lng.toFixed(4)})`);
+    setRouteError(null);
+  };
+  const handleMapClick = (latLng: LatLng) => {
+    if (isPointToPoint && pickTarget === 'end') {
+      setEndFromMap(latLng);
+      return;
+    }
+    setStartFromMap(latLng);
+    // Start placed and no finish yet: the next click sets the finish
+    if (isPointToPoint && !endLocation) setPickTarget('end');
+  };
+  // The map keeps one click listener: always call the latest handler
+  const mapClickRef = useRef(handleMapClick);
+  mapClickRef.current = handleMapClick;
 
   const protectedCrossingCount =
     currentRoute?.stats.safeCrossingCount ??
@@ -264,6 +298,16 @@ export default function App() {
               }}
               unit={unit}
               onUnitChange={setUnit}
+              onRouteTypeChange={(rt) => setIsPointToPoint(rt === 'point_to_point')}
+              endLocation={endLocation}
+              endAddress={endAddress}
+              onEndLocationChange={(loc, addr) => {
+                setEndLocation(loc);
+                setEndAddress(addr);
+                setRouteError(null);
+              }}
+              pickTarget={pickTarget}
+              onPickTargetChange={setPickTarget}
             />
           </div>
         </aside>
@@ -279,7 +323,7 @@ export default function App() {
                 <span className="text-stone-400 dark:text-stone-600">•</span>
                 <span>
                   {currentRoute
-                    ? `${unit === 'km' ? currentRoute.stats.distanceKm : currentRoute.stats.distanceMi} ${unit} ${currentRoute.routeType.replace('_', ' ')}`
+                    ? `${unit === 'km' ? currentRoute.stats.distanceKm : currentRoute.stats.distanceMi} ${unit} ${ROUTE_TYPE_LABEL[currentRoute.routeType] ?? currentRoute.routeType}`
                     : `Set trailhead & distance`}
                 </span>
               </div>
@@ -351,8 +395,11 @@ export default function App() {
               route={currentRoute}
               unit={unit}
               hoveredElevationPoint={hoveredElevationPoint}
-              onMapClick={handleMapClick}
+              onMapClick={(ll) => mapClickRef.current(ll)}
+              onStartDrag={setStartFromMap}
               selectedLocation={selectedLocation}
+              endLocation={isPointToPoint ? endLocation : null}
+              onEndDrag={setEndFromMap}
               isDarkMode={isDarkMode}
             />
           </div>
