@@ -7,7 +7,7 @@ vi.mock('../net/throttle', async (orig) => {
 });
 
 import { buildAreaContext, majorRoadMetres, resetAreaContextForTests } from '../areaContext';
-import { postpassToOverpassElements } from '../net/postpass';
+import { postpassToOverpassElements, resetPostpassForTests } from '../net/postpass';
 import { resetSurfaceIndexForTests } from '../surfaceIndex';
 import {
   calculateDistanceMeters,
@@ -125,6 +125,7 @@ afterEach(() => {
   resetThrottleForTests();
   resetGenerationVariantsForTests();
   resetRoutingCachesForTests();
+  resetPostpassForTests(); // a test with Postpass "down" must not leave the next one without data
 });
 
 const shareOn = (coords: [number, number][], lines: [number, number][][]) => {
@@ -338,4 +339,84 @@ describe('Road bike 20 mi loop when only two-point requests offer a paved altern
     });
     expect(Math.abs(route.stats.distanceMi - 20) / 20).toBeLessThanOrEqual(0.1);
   }, 240000);
+});
+
+// ---------------------------------------------------------------------------
+// Update 16 report: long run Out & Back went south into a new development instead of the
+// greenbelt 1 km north; road bike 30 mi loop missed the distance (33.3 / 23.4 mi).
+// ---------------------------------------------------------------------------
+describe('Run 13.1 mi Out & Back: the named greenbelt beats a denser web of park paths', () => {
+  // greenbelt 1 km north (E–W); a dense grid of unnamed park / subdivision paths 3–7 km south
+  const GBN = densify([pt(-16000, 1000), pt(16000, 1000)], 100);
+  const WEB: [number, number][][] = [];
+  for (let k = 0; k < 9; k++) {
+    WEB.push(densify([pt(-2000, -3000 - k * 500), pt(2000, -3000 - k * 500)], 100));
+    WEB.push(densify([pt(-2000 + k * 500, -3000), pt(-2000 + k * 500, -7000)], 100));
+  }
+  const greenways = [
+    ...Array.from({ length: 32 }, (_, k) =>
+      lineF(1300 + k, GBN.slice(k * 10, k * 10 + 11), { highway: 'cycleway', surface: 'asphalt', name: 'Boise River Greenbelt' })
+    ),
+    ...WEB.map((w, k) => lineF(1400 + k, w, { highway: 'cycleway', surface: 'asphalt' })),
+  ];
+  it('heads for the greenbelt', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    stub({ lines: [GBN, ...WEB], greenways });
+    const route = await generateFullRoute({
+      startLocation: PIN,
+      startingAddress: 'Pin',
+      activity: 'run',
+      routeType: 'out_and_back',
+      targetDistanceKm: 13.1 * 1.60934,
+      unit: 'mi',
+    });
+    expect(shareOn(route.coordinates, [GBN])).toBeGreaterThan(0.6);
+    expect(Math.min(...route.coordinates.map((p) => xyOf(p)[1]))).toBeGreaterThan(-1500); // never down south
+  }, 240000);
+});
+
+describe('Road bike 30 mi loop where longer legs wind more (distance not proportional)', () => {
+  it('lands inside the distance window', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        if (!url.includes('routing.openstreetmap.de')) return new Response('down', { status: 503 });
+        const wps = url.split('/driving/')[1].split('?')[0].split(';')
+          .map((p) => p.split(',').map(Number)).map(([lng, lat]) => [lat, lng] as [number, number]);
+        const g: [number, number][] = [wps[0]];
+        for (let i = 1; i < wps.length; i++) {
+          const a = wps[i - 1];
+          const b = wps[i];
+          const km = calculateDistanceMeters(a, b) / 1000;
+          // zig-zag whose detour grows with leg length: route factor 1.1 at 1 km → ~1.7 at 12 km
+          const n = Math.max(4, Math.round(km * 4));
+          const amp = (0.05 + 0.025 * km) / 111.32;
+          const dx = b[1] - a[1];
+          const dy = b[0] - a[0];
+          const len = Math.hypot(dx, dy) || 1;
+          for (let k = 1; k <= n; k++) {
+            const t = k / n;
+            const off = k === n ? 0 : (k % 2 === 0 ? 1 : -1) * amp;
+            g.push([a[0] + dy * t + (dx / len) * off, a[1] + dx * t - (dy / len) * off]);
+          }
+        }
+        const step = { name: 'Main St', mode: 'cycling', distance: 900, duration: 160, maneuver: { type: 'turn', location: [wps[0][1], wps[0][0]] } };
+        return new Response(
+          JSON.stringify({ code: 'Ok', routes: [{ geometry: { coordinates: g.map(([la, ln]) => [ln, la]) }, legs: [{ annotation: { nodes: g.map((_, k) => 6000 + k) }, steps: [step] }] }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      })
+    );
+    const route = await generateFullRoute({
+      startLocation: PIN,
+      startingAddress: 'Pin',
+      activity: 'road_bike',
+      routeType: 'loop',
+      targetDistanceKm: 30 * 1.60934,
+      unit: 'mi',
+    });
+    expect(Math.abs(route.stats.distanceMi - 30) / 30).toBeLessThanOrEqual(0.05);
+  }, 300000);
 });
