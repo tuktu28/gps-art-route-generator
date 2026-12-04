@@ -1106,6 +1106,71 @@ function calculateAngleDelta(a: number, b: number): number {
 }
 
 /**
+ * Removes "petals": places where the route goes out along a street / path and comes straight back
+ * the same way (a U-turn at a waypoint, a cul-de-sac dip, a stub of path). Such a there-and-back
+ * never helps connectivity, so it is folded away. Arms longer than maxArmM are kept (a long
+ * retrace is a deliberate stem, and folding it would wreck the distance).
+ */
+export function foldRetracedSpurs(
+  coordinates: [number, number][],
+  maxArmM: number = 1200,
+  tolM: number = 18
+): [number, number][] {
+  if (!coordinates || coordinates.length < 5) return coordinates || [];
+  const pts = [...coordinates];
+  let j = 1;
+  let guard = 0;
+  while (j < pts.length - 1 && guard++ < 20000) {
+    // A U-turn at j: heading in vs heading out differ by more than 150°
+    let a = j - 1;
+    while (a > 0 && calculateDistanceMeters(pts[a], pts[j]) < 10) a--;
+    let b = j + 1;
+    while (b < pts.length - 1 && calculateDistanceMeters(pts[b], pts[j]) < 10) b++;
+    if (
+      calculateDistanceMeters(pts[a], pts[j]) < 5 ||
+      calculateDistanceMeters(pts[b], pts[j]) < 5 ||
+      calculateAngleDelta(calculateHeadingDeg(pts[a], pts[j]), calculateHeadingDeg(pts[j], pts[b])) < 150
+    ) {
+      j++;
+      continue;
+    }
+    // Walk forward while each point lies on the way in (searching backwards from the matched spot)
+    let s = j; // back-arm vertex matched so far
+    let k = j + 1;
+    let armM = 0;
+    let tooLong = false;
+    for (; k < pts.length; k++) {
+      let bestS = -1;
+      let bestD = Infinity;
+      for (let t = s; t >= Math.max(1, s - 40); t--) {
+        const d = pointToSegmentDistanceMeters(pts[k], pts[t - 1], pts[t]);
+        if (d < bestD) {
+          bestD = d;
+          bestS = t;
+        }
+      }
+      if (bestS < 0 || bestD > tolM) break;
+      s = bestS;
+      armM += calculateDistanceMeters(pts[k - 1], pts[k]);
+      if (armM > maxArmM) {
+        tooLong = true;
+        break;
+      }
+    }
+    const lastK = k - 1; // last point still on the way in
+    const iKeep = Math.max(0, s - 1); // where the way in is rejoined
+    if (tooLong || armM < 20 || lastK <= j || k >= pts.length) {
+      // k === pts.length: the route ENDS on the retrace (an out-and-back leg's own turnaround)
+      j++;
+      continue;
+    }
+    pts.splice(iKeep + 1, lastK - iKeep); // join pts[iKeep] → pts[lastK + 1]
+    j = Math.max(1, iKeep);
+  }
+  return pts;
+}
+
+/**
  * Eliminates dead-end backtrack spurs / cul-de-sac antennas (R9).
  */
 export function eliminateSpursAndInAndOuts(
@@ -1166,7 +1231,8 @@ export function eliminateSpursAndInAndOuts(
     clean.push(pts[pts.length - 1]);
   }
 
-  return clean;
+  // Longer there-and-back petals (up to 1.2 km each way) the short-window pass above can't see
+  return foldRetracedSpurs(clean);
 }
 
 function rdpSimplifyRange(
@@ -2985,6 +3051,189 @@ function collectTechnicalWarnings(
   return warnings;
 }
 
+// ---------------------------------------------------------------------------
+// Anchor planning (Point to Point style) for Loop and Out & Back: pick a few far points ON the
+// preferred network (trails / greenways / bike lanes), then let the router join them with the same
+// corridor-following legs Point to Point uses. Few waypoints = natural routes, no petals.
+// ---------------------------------------------------------------------------
+
+export interface AnchorPoint {
+  p: [number, number];
+  dKm: number;
+  bearing: number;
+  /** Metres (weighted) of preferred network within 400 m: how "on the network" this spot is. */
+  density: number;
+}
+
+/** Spots on the preferred network between minKm and maxKm (straight line) from the start. */
+export function anchorCandidates(
+  start: LatLng,
+  segs: TrailSegment[],
+  minKm: number,
+  maxKm: number
+): AnchorPoint[] {
+  if (!segs || segs.length === 0) return [];
+  const s: [number, number] = [start.lat, start.lng];
+  const cell = 0.005;
+  const key = (p: [number, number]) => `${Math.floor(p[0] / cell)}_${Math.floor(p[1] / cell)}`;
+  const grid = new Map<string, { m: [number, number]; w: number }[]>();
+  const pieces: { m: [number, number]; w: number }[] = [];
+  for (const sg of segs) {
+    const n = Math.max(1, Math.ceil(sg.lengthM / 150));
+    for (let i = 0; i < n; i++) {
+      const t = (i + 0.5) / n;
+      const m: [number, number] = [sg.a[0] + (sg.b[0] - sg.a[0]) * t, sg.a[1] + (sg.b[1] - sg.a[1]) * t];
+      const piece = { m, w: (sg.lengthM / n) * sg.weight };
+      pieces.push(piece);
+      const k = key(m);
+      const list = grid.get(k);
+      if (list) list.push(piece);
+      else grid.set(k, [piece]);
+    }
+  }
+  const out: AnchorPoint[] = [];
+  const seen = new Set<string>();
+  for (const pc of pieces) {
+    const dKm = calculateDistanceMeters(s, pc.m) / 1000;
+    if (dKm < minKm || dKm > maxKm) continue;
+    // one candidate per ~150 m cell keeps this fast on big networks
+    const dedupe = `${Math.round(pc.m[0] / 0.0013)}_${Math.round(pc.m[1] / 0.0018)}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    let density = 0;
+    const cy = Math.floor(pc.m[0] / cell);
+    const cx = Math.floor(pc.m[1] / cell);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (const q of grid.get(`${cy + dy}_${cx + dx}`) ?? []) {
+          if (calculateDistanceMeters(pc.m, q.m) <= 400) density += q.w;
+        }
+      }
+    }
+    out.push({ p: pc.m, dKm, bearing: calculateHeadingDeg(s, pc.m), density });
+  }
+  return out.sort((a, b) => b.density - a.density);
+}
+
+/** Best anchor in each of up to `max` directions at least minSepDeg apart. */
+export function pickAnchorDirections(cands: AnchorPoint[], max: number = 3, minSepDeg: number = 70): AnchorPoint[] {
+  const picks: AnchorPoint[] = [];
+  for (const c of cands) {
+    if (picks.every((p) => calculateAngleDelta(p.bearing, c.bearing) >= minSepDeg)) picks.push(c);
+    if (picks.length >= max) break;
+  }
+  return picks;
+}
+
+/** Point `km` from start on `bearingDeg` (0 = north). */
+function pointOnBearing(start: LatLng, bearingDeg: number, km: number): [number, number] {
+  const r = (bearingDeg * Math.PI) / 180;
+  return [
+    start.lat + (Math.cos(r) * km) / 111.32,
+    start.lng + (Math.sin(r) * km) / (111.32 * Math.cos((start.lat * Math.PI) / 180)),
+  ];
+}
+
+/** start → end waypoints following the network between them (Point to Point legs), or just [start, end]. */
+function corridorLeg(
+  a: [number, number],
+  b: [number, number],
+  corridors: CorridorNode[],
+  activity: ActivityType
+): [number, number][] {
+  const straightKm = calculateDistanceMeters(a, b) / 1000;
+  const wps = buildPointToPointCorridorWaypoints(
+    { lat: a[0], lng: a[1] },
+    { lat: b[0], lng: b[1] },
+    corridors,
+    activity,
+    straightKm * 1.3,
+    0
+  );
+  return wps ?? [a, b];
+}
+
+/** Joins legs [a..b], [b..c] … into one waypoint list without repeating the shared points. */
+function joinLegs(legs: [number, number][][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const leg of legs) {
+    for (const p of leg) {
+      const last = out[out.length - 1];
+      if (!last || calculateDistanceMeters(last, p) > 30) out.push(p);
+    }
+  }
+  return out;
+}
+
+/** Network segments an activity should stick to (trails for hike/MTB, greenways / bike lanes otherwise). */
+function anchorSegmentsFor(
+  activity: ActivityType,
+  trailSegments: TrailSegment[] | undefined,
+  greenSegments: TrailSegment[] | undefined
+): TrailSegment[] {
+  if (isTrailActivityType(activity)) return (trailSegments ?? []).filter((sg) => sg.weight >= 0.3);
+  return greenSegments ?? [];
+}
+
+/** How much longer than straight lines routes run on this network (switchbacks on trails). */
+function anchorRouteFactor(activity: ActivityType): number {
+  return isTrailActivityType(activity) ? 1.45 : 1.3;
+}
+
+/**
+ * Loop anchors: start → A → B → start, an equilateral-ish triangle whose corners sit on the
+ * preferred network, joined by corridor-following legs. null when there is no network nearby.
+ */
+export function buildAnchorLoopWaypoints(
+  start: LatLng,
+  targetKm: number,
+  corridors: CorridorNode[],
+  activity: ActivityType,
+  segs: TrailSegment[],
+  variantIndex: number = 0
+): [number, number][] | null {
+  const sideKm = targetKm / anchorRouteFactor(activity) / 3;
+  if (sideKm < 0.25) return null;
+  const s: [number, number] = [start.lat, start.lng];
+  const picks = pickAnchorDirections(anchorCandidates(start, segs, sideKm * 0.7, sideKm * 1.3), 3, 70);
+  if (picks.length === 0) return null;
+  const A = picks[variantIndex % picks.length];
+  // B: 60° either side of A at the same distance; take the side with more network there
+  const sides = variantIndex % 2 === 0 ? [60, -60] : [-60, 60];
+  let best: { p: [number, number]; score: number } | null = null;
+  for (const turn of sides) {
+    const ideal = pointOnBearing(start, A.bearing + turn, sideKm);
+    const near = anchorCandidates(start, segs, sideKm * 0.6, sideKm * 1.4).filter(
+      (c) => calculateDistanceMeters(c.p, ideal) <= sideKm * 450 &&
+        calculateDistanceMeters(c.p, A.p) >= sideKm * 500
+    );
+    const pick = near[0];
+    const cand = pick ? { p: pick.p, score: pick.density } : { p: ideal, score: 0 };
+    if (!best || cand.score > best.score) best = cand;
+  }
+  const B = best!.p;
+  // Each leg skips network the loop already used (otherwise the way home runs back along the
+  // same greenway, and the petal fold turns the loop into a short out-and-back)
+  const legs: [number, number][][] = [];
+  for (const [a, b] of [
+    [s, A.p],
+    [A.p, B],
+    [B, s],
+  ] as [[number, number], [number, number]][]) {
+    const leg = corridorLeg(a, b, corridors, activity);
+    const used = joinLegs(legs);
+    const fresh = leg.filter((p, i) => {
+      if (i === 0 || i === leg.length - 1 || used.length < 2) return true;
+      for (let k = 1; k < used.length; k++) {
+        if (pointToSegmentDistanceMeters(p, used[k - 1], used[k]) < 150) return false;
+      }
+      return true;
+    });
+    legs.push(fresh);
+  }
+  return joinLegs(legs);
+}
+
 /**
  * Generates real-road Loop route with ±5% accuracy (±10% MTB), C-5 tag validation,
  * C-6 airport boundary enforcement, and real-road fallback if safety rules can't be satisfied.
@@ -3079,9 +3328,37 @@ export async function generateRoadLoopRoute(
     );
   };
 
+  // 0. Anchor loop (Point to Point style): two corners on the trail / greenway / bike-lane
+  //    network, joined by network-following legs. Resized up to twice to land on the distance.
+  const loopAnchorSegs = anchorSegmentsFor(activity, trailSegments, greenSegments);
+  if (loopAnchorSegs.length > 0) {
+    let planKm = targetDistanceKm;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (budget.used >= budget.maxCalls) break;
+      const wps = buildAnchorLoopWaypoints(start, planKm, corridors, activity, loopAnchorSegs, variantIndex);
+      if (!wps || wps.length < 3) break;
+      budget.onStatus?.(attempt === 0 ? 'Routing loop along the network…' : 'Resizing the loop…');
+      const res = await fetchRealRoadPath(wps, activity, {
+        allowUTurns: true,
+        safeCrossingNodes,
+        preferRoadLayout: isTrailActivity ? false : preferRoadLayout,
+        airportZones,
+        budget,
+        skipOverpassAudit: skipAudit,
+      });
+      if (!res || res.coordinates.length < 4) break;
+      const cleaned = eliminateSpursAndInAndOuts(res.coordinates, true);
+      recordCandidate(res, cleaned, wps);
+      const gotKm = calculateTotalDistanceKm(cleaned);
+      if (Math.abs(gotKm - targetDistanceKm) / targetDistanceKm <= toleranceMargin) break;
+      planKm = Math.max(targetDistanceKm * 0.4, Math.min(targetDistanceKm * 2, planKm * (targetDistanceKm / Math.max(0.2, gotKm))));
+    }
+  }
+  const anchorLoopGood = () => isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin);
+
   // 1. Preferred corridor traversal. Hike/MTB ALWAYS try a loop inside the trail network first
   //    (variants change the entry/direction instead of skipping the trail loop).
-  if (isTrailActivity) {
+  if (isTrailActivity && !anchorLoopGood()) {
     let scale = 1;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (budget.used >= budget.maxCalls) break;
@@ -3111,7 +3388,7 @@ export async function generateRoadLoopRoute(
         scale = Math.max(0.5, Math.min(2.2, scale * Math.pow(targetDistanceKm / Math.max(0.2, dist), 0.9)));
       }
     }
-  } else if (activity === 'run' || activity === 'road_bike') {
+  } else if ((activity === 'run' || activity === 'road_bike') && !anchorLoopGood()) {
     const gwWaypoints = buildGreenwayTraversalWaypoints(
       start,
       targetDistanceKm,
@@ -3272,6 +3549,11 @@ export async function generateRoadLoopRoute(
         return !!hit && hit.distM < 25;
       };
       const wasOnGreenway = baseWps.map(onGreenway);
+      // Via points sitting on a signal / all-way stop stay put: scaling them away is how a fixed-up
+      // loop went back to crossing the busy road unprotected
+      const isSignalVia = baseWps.map((p) =>
+        safeCrossingNodes.some((n) => calculateDistanceMeters(p, [n.lat, n.lng]) < 15)
+      );
       for (let fix = 0; fix < 6; fix++) {
         const best = focusBest();
         if (!best || best.diffKm / targetDistanceKm <= toleranceMargin) break;
@@ -3298,7 +3580,9 @@ export async function generateRoadLoopRoute(
         factor = Math.max(0.3, Math.min(2.5, factor));
         if (samples.some((x) => Math.abs(x.f - factor) < 0.01)) break; // no progress possible
 
-        let scaled = scaleLoopWaypoints(baseWps, [start.lat, start.lng], factor);
+        let scaled = scaleLoopWaypoints(baseWps, [start.lat, start.lng], factor).map((p, i) =>
+          isSignalVia[i] ? baseWps[i] : p
+        );
         if (trailSegments && trailSegments.length > 0) {
           const core = trailSegments.filter((sg) => sg.weight >= 0.3);
           scaled = scaled.map((p, i) => {
@@ -3598,9 +3882,83 @@ export async function generateRoadOutAndBackRoute(
     );
   };
 
+  // 0. Anchor out & back (Point to Point style): a turnaround ON the trail / greenway /
+  //    bike-lane network about half the distance away, reached by a network-following leg (few
+  //    waypoints, so no petals). A long leg is simply cut at the halfway point; a short one moves
+  //    the turnaround farther out along the same direction.
+  const obAnchorSegs = anchorSegmentsFor(activity, trailSegments, greenSegments);
+  const anchorOutLeg = async (wps: [number, number][]) => {
+    let res = await fetchRealRoadPath(wps, activity, {
+      allowUTurns: true,
+      safeCrossingNodes,
+      preferRoadLayout: isTrailActivity ? false : preferRoadLayout,
+      airportZones,
+      budget,
+      skipOverpassAudit: skipAudit,
+      auditWithinKm: halfTargetKm,
+    });
+    // Run: move unprotected street crossings (not the greenway's own) to nearby signals
+    if (activity === 'run' && res?.crossingsVerified && budget.used < budget.maxCalls) {
+      const offGreenway = (xs: SafeCrossing[]) =>
+        xs.filter(isUnprotectedCrossing).filter((x) => !greenSegments || !isPointOnSegments([x.lat, x.lng], greenSegments, 25));
+      const unprotected = offGreenway(res.safeCrossings);
+      const vias = pickProtectedCrossingVias(res.coordinates, unprotected, safeCrossingNodes);
+      if (vias.length > 0) {
+        const viaRes = await fetchRealRoadPath(insertViasIntoWaypoints(wps, res.coordinates, vias), activity, {
+          allowUTurns: true,
+          safeCrossingNodes,
+          preferRoadLayout,
+          airportZones,
+          budget,
+          skipOverpassAudit: skipAudit,
+          auditWithinKm: halfTargetKm,
+        });
+        if (viaRes && viaRes.coordinates.length >= 2 && !viaRes.hasProhibitedRamps && viaRes.crossingsVerified &&
+          offGreenway(viaRes.safeCrossings).length < unprotected.length) {
+          res = viaRes;
+        }
+      }
+    }
+    return res;
+  };
+  if (obAnchorSegs.length > 0) {
+    const s0: [number, number] = [start.lat, start.lng];
+    // Aim a little long: an overshooting leg is just cut at the halfway point (the turnaround
+    // then sits mid-trail), while a short one costs another routing call
+    const wantKm = halfTargetKm / 1.15;
+    const dirs = pickAnchorDirections(anchorCandidates(start, obAnchorSegs, wantKm * 0.7, wantKm * 1.3), 3, 70);
+    const ordered = dirs.length > 0 ? [...dirs.slice(variantIndex % dirs.length), ...dirs.slice(0, variantIndex % dirs.length)] : [];
+    // Farthest network spot in a direction: an out & back wants to ride the network all the way
+    // out (the leg is cut at halfway anyway), not stop at the busiest junction
+    const farthestAlong = (bearing: number, minKm: number, maxKm: number, minDensity: number) =>
+      anchorCandidates(start, obAnchorSegs, minKm, maxKm)
+        .filter((c) => calculateAngleDelta(c.bearing, bearing) <= 30 && c.density >= minDensity)
+        .sort((a, b) => b.dKm - a.dKm)[0];
+    for (const dir of ordered.slice(0, 2)) {
+      let T = farthestAlong(dir.bearing, wantKm * 0.7, wantKm * 1.6, dir.density * 0.4)?.p ?? dir.p;
+      for (let iter = 0; iter < 3; iter++) {
+        if (budget.used >= budget.maxCalls) break;
+        budget.onStatus?.(iter === 0 ? 'Routing out & back along the network…' : 'Moving the turnaround…');
+        const wps = corridorLeg(s0, T, corridors, activity);
+        const res = await anchorOutLeg(wps);
+        if (!res || res.coordinates.length < 2) break;
+        const leg = sliceOutboundAndMirror(res.coordinates, halfTargetKm);
+        const legKm = calculateTotalDistanceKm(leg);
+        if (legKm >= halfTargetKm * 0.5) recordCandidate([...leg, ...[...leg].reverse().slice(1)], res);
+        if (legKm >= halfTargetKm * (1 - toleranceMargin)) break;
+        // Too short: turnaround farther out in the same direction, on the network when possible
+        const dNow = calculateDistanceMeters(s0, T) / 1000;
+        const dNext = Math.min(dNow * 2.5, dNow * (halfTargetKm / Math.max(0.1, legKm)) * 1.05);
+        T = farthestAlong(dir.bearing, dNow * 1.05, dNext * 1.3, 0)?.p ?? pointOnBearing(start, calculateHeadingDeg(s0, T), dNext);
+      }
+      if (isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin)) break;
+    }
+  }
+  const anchorObGood = () => isCandidateGoodEnough(currentBest(), activity, targetDistanceKm, toleranceMargin);
+
   // 1a. Hike / MTB: head OUT along real trails in the direction with the most trail. Two
   //     directions are tried (variantIndex picks which), so repeat clicks give new routes.
-  if (isTrailActivity) {
+  if (isTrailActivity && !anchorObGood()) {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (budget.used >= budget.maxCalls) break;
       const trailWps = buildTrailOutAndBackWaypoints(
@@ -3631,7 +3989,7 @@ export async function generateRoadOutAndBackRoute(
 
   // 1b. Run / Road Bike: preferred greenway out-and-back (every click; repeat clicks pick the
   //     2nd / 3rd best greenway so routes still vary)
-  if ((activity === 'run' || activity === 'road_bike') && budget.used < budget.maxCalls) {
+  if ((activity === 'run' || activity === 'road_bike') && budget.used < budget.maxCalls && !anchorObGood()) {
     const gwWaypoints = buildGreenwayTraversalWaypoints(
       start,
       targetDistanceKm,
