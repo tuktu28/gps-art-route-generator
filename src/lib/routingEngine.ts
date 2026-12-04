@@ -4064,6 +4064,310 @@ export async function generateRoadOutAndBackRoute(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Point to Point: start → end
+// ---------------------------------------------------------------------------
+
+/** Point to Point: longest straight-line gap between start and end (km). */
+export const POINT_TO_POINT_MAX_STRAIGHT_KM = 80;
+/** Point to Point with no distance set: how much longer than the direct way a safer / greener route may be. */
+const P2P_DIRECT_SLACK = 0.3;
+
+/** Thrown when the requested distance is shorter than the shortest way between the two points. */
+export class PointToPointTooShortError extends Error {
+  directKm: number;
+  constructor(directKm: number) {
+    super('Point to Point distance shorter than the direct route');
+    this.directKm = directKm;
+  }
+}
+
+/**
+ * Point to Point: waypoints that follow the best greenway / bike path / trail lying roughly
+ * between start and end (inside an ellipse whose start→p→end sum is at most maxSumKm).
+ */
+export function buildPointToPointCorridorWaypoints(
+  start: LatLng,
+  end: LatLng,
+  corridors: CorridorNode[],
+  activity: ActivityType,
+  maxSumKm: number,
+  variantIndex: number = 0
+): [number, number][] | null {
+  const types: CorridorNode['type'][] =
+    activity === 'run'
+      ? ['greenway']
+      : isRoadCyclingActivity(activity)
+      ? ['greenway', 'bike_lane']
+      : isTrailActivityType(activity)
+      ? trailTypesForActivity(activity)
+      : [];
+  if (types.length === 0) return null;
+  const s: [number, number] = [start.lat, start.lng];
+  const e: [number, number] = [end.lat, end.lng];
+  const straightKm = calculateDistanceMeters(s, e) / 1000;
+  if (straightKm < 0.2) return null;
+  const sumKm = (p: [number, number]) => (calculateDistanceMeters(s, p) + calculateDistanceMeters(p, e)) / 1000;
+
+  // Group by greenway (any "...greenbelt" name is one greenbelt); measure the length inside the ellipse
+  const groups = new Map<string, { pts: [number, number][]; lenKm: number }>();
+  for (const c of corridors) {
+    if (!types.includes(c.type) || !c.geometry || c.geometry.length < 2) continue;
+    const nm = (c.name || '').trim().toLowerCase();
+    const key = !nm ? `way:${c.wayId}` : /greenbelt/.test(nm) ? 'greenbelt' : nm;
+    let g = groups.get(key);
+    for (let i = 0; i < c.geometry.length; i++) {
+      const p = c.geometry[i];
+      if (sumKm(p) > maxSumKm) continue;
+      if (!g) {
+        g = { pts: [], lenKm: 0 };
+        groups.set(key, g);
+      }
+      g.pts.push(p);
+      if (i > 0 && sumKm(c.geometry[i - 1]) <= maxSumKm) {
+        g.lenKm += calculateDistanceMeters(c.geometry[i - 1], p) / 1000;
+      }
+    }
+  }
+  const minLenKm = Math.max(0.4, straightKm * 0.15);
+  const ranked = [...groups.values()].filter((g) => g.lenKm >= minLenKm).sort((a, b) => b.lenKm - a.lenKm);
+  if (ranked.length === 0) return null;
+  // Repeat clicks may take the 2nd greenway, but only one nearly as long
+  const strong = ranked.filter((g) => g.lenKm >= ranked[0].lenKm * 0.6).slice(0, 2);
+  const chosen = strong[variantIndex % strong.length];
+
+  // Order along start → end and keep one point every ~straight/10 (≥ 600 m)
+  const kx = Math.cos((start.lat * Math.PI) / 180);
+  const ax = (e[1] - s[1]) * kx;
+  const ay = e[0] - s[0];
+  const a2 = ax * ax + ay * ay || 1e-12;
+  const proj = (p: [number, number]) => (((p[1] - s[1]) * kx) * ax + (p[0] - s[0]) * ay) / a2;
+  const ordered = chosen.pts
+    .map((p) => ({ p, t: proj(p) }))
+    .filter((x) => x.t > 0.02 && x.t < 0.98)
+    .sort((a, b) => a.t - b.t);
+  if (ordered.length < 2) return null;
+  const stepT = Math.max(0.6 / straightKm, 0.1);
+  const out: [number, number][] = [ordered[0].p];
+  let lastT = ordered[0].t;
+  for (const x of ordered.slice(1, -1)) {
+    if (x.t - lastT >= stepT && out.length < 9) {
+      out.push(x.p);
+      lastT = x.t;
+    }
+  }
+  const last = ordered[ordered.length - 1];
+  if (calculateDistanceMeters(out[out.length - 1], last.p) > 150) out.push(last.p);
+  return [s, ...out, e];
+}
+
+/** A point `offsetKm` to the left (side = 1) or right (side = -1) of the start→end midpoint. */
+function perpendicularDetourPoint(start: LatLng, end: LatLng, offsetKm: number, side: 1 | -1): [number, number] {
+  const kx = 111.32 * Math.cos((((start.lat + end.lat) / 2) * Math.PI) / 180);
+  const dx = (end.lng - start.lng) * kx;
+  const dy = (end.lat - start.lat) * 111.32;
+  const len = Math.hypot(dx, dy) || 1;
+  // left normal of (dx, dy) is (-dy, dx)
+  const nx = (-dy / len) * side;
+  const ny = (dx / len) * side;
+  return [(start.lat + end.lat) / 2 + (ny * offsetKm) / 111.32, (start.lng + end.lng) / 2 + (nx * offsetKm) / kx];
+}
+
+/**
+ * Point to Point route. With no target distance (null) it finds the safest / greenest way
+ * between the points (up to 30% longer than the direct way). With a target it stretches the route
+ * with a detour to land on that distance.
+ */
+export async function generatePointToPointRoute(
+  start: LatLng,
+  end: LatLng,
+  targetDistanceKm: number | null,
+  activity: ActivityType,
+  budget: RoutingBudget = createRoutingBudget(20),
+  variantIndex: number = 0,
+  previous?: [number, number][]
+): Promise<{
+  coordinates: [number, number][];
+  safeCrossings: SafeCrossing[];
+  safeCrossingNodes: SafeCrossingNode[];
+  routeNodeIds: number[];
+  technicalWarnings?: TechnicalSegmentWarning[];
+  gravelFallbackUsed?: boolean;
+  safetyFallbackUsed?: boolean;
+  terrainFocus?: string;
+  surfaceType?: string;
+  directKm: number;
+  /** Stretch mode: how far (fraction) the best route is from the target. */
+  offTarget: number;
+}> {
+  const s: [number, number] = [start.lat, start.lng];
+  const e: [number, number] = [end.lat, end.lng];
+  const straightKm = calculateDistanceMeters(s, e) / 1000;
+  const mid: LatLng = { lat: (start.lat + end.lat) / 2, lng: (start.lng + end.lng) / 2 };
+  const isTrail = isTrailActivityType(activity);
+  const isRoadCycling = isRoadCyclingActivity(activity);
+  const preferRoadLayout = isBikeActivity(activity);
+  const skipAudit = !(isRoadCycling || isTrail || activity === 'run');
+  const airportZones: AirportZone[] = [];
+
+  budget.onStatus?.('Finding greenways & trails…');
+  const extraKm = targetDistanceKm ? Math.max(0, targetDistanceKm - straightKm) * 0.35 : 0;
+  const discovered = await discoverCorridorAndCrossingContext(
+    mid,
+    Math.min(12, straightKm / 2 + 1.5 + extraKm),
+    activity,
+    airportZones
+  );
+  const corridors = discovered.corridors;
+  const safeCrossingNodes =
+    discovered.safeCrossingNodes.length > 0 ? discovered.safeCrossingNodes : getAreaContextNear(mid)?.signals ?? [];
+  const trailSegments = isTrail ? buildTrailSegments(corridors, activity) : undefined;
+  const greenSegments = activity === 'run' || isRoadCycling ? buildGreenwaySegments(corridors, activity) : undefined;
+
+  const route = (wps: [number, number][]) =>
+    fetchRealRoadPath(wps, activity, {
+      allowUTurns: true,
+      safeCrossingNodes,
+      preferRoadLayout,
+      airportZones,
+      budget,
+      skipOverpassAudit: skipAudit,
+    });
+  type Raw = { coords: [number, number][]; res: RealRoadPathResult; wps: [number, number][] };
+  const raws: Raw[] = [];
+  const add = (res: RealRoadPathResult | null, wps: [number, number][]): Raw | null => {
+    if (!res || res.coordinates.length < 2 || res.hasProhibitedRamps || res.hasAirportProximity) return null;
+    const r = { coords: res.coordinates, res, wps };
+    raws.push(r);
+    return r;
+  };
+  const kmOf = (r: Raw) => calculateTotalDistanceKm(r.coords);
+
+  // 1. The direct way
+  budget.onStatus?.('Routing start to end…');
+  const direct = add(await route([s, e]), [s, e]);
+  if (!direct) {
+    throw new Error(
+      isRoadCycling
+        ? 'No paved route could be found between these two points. Try moving the start or end point.'
+        : 'No route could be found between these two points. Try moving the start or end point.'
+    );
+  }
+  const directKm = kmOf(direct);
+  const stretch = !!targetDistanceKm && targetDistanceKm > directKm;
+  const tol = targetDistanceKm ? distanceToleranceFraction(targetDistanceKm) : P2P_DIRECT_SLACK;
+  if (targetDistanceKm && targetDistanceKm < directKm * (1 - tol)) {
+    throw new PointToPointTooShortError(directKm);
+  }
+  const goalKm = targetDistanceKm ?? directKm;
+  const routeFactor = Math.max(1, directKm / Math.max(0.05, straightKm));
+
+  // 2. Along the best greenway / bike path / trail between the points
+  if (isTrail || activity === 'run' || isRoadCycling) {
+    const maxSum = stretch ? goalKm / routeFactor : straightKm * 1.3;
+    const wps = buildPointToPointCorridorWaypoints(start, end, corridors, activity, maxSum, variantIndex);
+    if (wps && budget.used < budget.maxCalls) {
+      budget.onStatus?.(isTrail ? 'Routing along trails…' : 'Routing along greenways…');
+      add(await route(wps), wps);
+    }
+  }
+
+  // 3. Regenerate (direct mode): a slightly different way, alternating sides
+  if (!stretch && variantIndex > 0 && budget.used < budget.maxCalls) {
+    const side: 1 | -1 = variantIndex % 2 === 1 ? 1 : -1;
+    const off = Math.min(0.35, 0.12 * Math.ceil(variantIndex / 2)) * straightKm;
+    const d = perpendicularDetourPoint(start, end, off, side);
+    add(await route([s, d, e]), [s, d, e]);
+  }
+
+  // 4. Stretch to the target: a detour off the start→end line, sized and then fixed up
+  if (stretch) {
+    const wantSum = goalKm / routeFactor; // straight-line length start→D→end should be about this
+    const h0 = Math.sqrt(Math.max(0, (wantSum / 2) ** 2 - (straightKm / 2) ** 2));
+    const sides: (1 | -1)[] = variantIndex % 2 === 0 ? [1, -1] : [-1, 1];
+    const greenWps = raws.length > 1 ? raws[1].wps : null; // detour off the greenway route when there is one
+    for (const side of sides) {
+      let h = Math.max(0.2, h0);
+      for (let iter = 0; iter < 4; iter++) {
+        if (budget.used >= budget.maxCalls) break;
+        budget.onStatus?.(iter === 0 ? 'Stretching the route to your distance…' : 'Fine-tuning the distance…');
+        const d = perpendicularDetourPoint(start, end, h, side);
+        const wps: [number, number][] = greenWps
+          ? (() => {
+              // insert D among the greenway points by its position along start → end
+              const inner = greenWps.slice(1, -1);
+              const tOf = (p: [number, number]) =>
+                calculateDistanceMeters(s, p) / (calculateDistanceMeters(s, p) + calculateDistanceMeters(p, e));
+              const all = [...inner, d].sort((a, b) => tOf(a) - tOf(b));
+              return [s, ...all, e];
+            })()
+          : [s, d, e];
+        const r = add(await route(wps), wps);
+        if (!r) break;
+        const km = kmOf(r);
+        if (Math.abs(km - goalKm) / goalKm <= tol) break;
+        // routed extra ≈ proportional to the detour offset
+        const gotExtra = Math.max(0.05, km - directKm);
+        const wantExtra = goalKm - directKm;
+        h = Math.max(0.1, Math.min(h * 3, h * (wantExtra / gotExtra)));
+      }
+      const best = raws.reduce((b, r) => (Math.abs(kmOf(r) - goalKm) < Math.abs(kmOf(b) - goalKm) ? r : b), raws[0]);
+      if (Math.abs(kmOf(best) - goalKm) / goalKm <= tol) break;
+    }
+  }
+
+  const build = (r: Raw) =>
+    buildRouteCandidate(r.coords, r.res, activity, goalKm, [], trailSegments, r.wps, greenSegments);
+  let candidates = raws.map(build);
+
+  // 5. Run: move unprotected street crossings (not the greenway's own) to nearby signals
+  if (activity === 'run' && budget.used < budget.maxCalls) {
+    const best = pickBestRouteCandidate(candidates, activity, goalKm, tol);
+    const offGreen = best
+      ? best.safeCrossings
+          .filter(isUnprotectedCrossing)
+          .filter((x) => !greenSegments || !isPointOnSegments([x.lat, x.lng], greenSegments, 25))
+      : [];
+    if (best && best.waypoints && offGreen.length > 0) {
+      const vias = pickProtectedCrossingVias(best.coords, offGreen, safeCrossingNodes);
+      if (vias.length > 0) {
+        budget.onStatus?.('Re-routing through signalized crossings…');
+        const wps = insertViasIntoWaypoints(best.waypoints, best.coords, vias);
+        const r = add(await route(wps), wps);
+        if (r) candidates.push(build(r));
+      }
+    }
+  }
+
+  // Regenerate: never hand back the route already on screen when another one works
+  if (previous && previous.length > 1) {
+    const fresh = candidates.filter((c) => !isSameRoute(c.coords, previous));
+    if (fresh.length > 0) candidates = fresh;
+  }
+
+  const winner = pickBestRouteCandidate(candidates, activity, goalKm, tol);
+  if (!winner) throw new Error(isRoadCycling ? ROAD_BIKE_UNPAVED_MESSAGE : 'No route could be found between these two points.');
+
+  const technicalWarnings = collectTechnicalWarnings(winner.coords, corridors, activity);
+  return {
+    coordinates: winner.coords,
+    safeCrossings: winner.safeCrossings,
+    safeCrossingNodes,
+    routeNodeIds: winner.routeNodeIds,
+    technicalWarnings: technicalWarnings.length > 0 ? technicalWarnings : undefined,
+    gravelFallbackUsed:
+      (activity === 'mountain_bike' &&
+        corridors.some((c) => c.type === 'gravel_path') &&
+        !corridors.some((c) => c.type === 'mtb_trail')) ||
+      undefined,
+    safetyFallbackUsed: !winner.safe || undefined,
+    terrainFocus: winner.audit?.terrainFocus,
+    surfaceType: winner.audit?.surfaceType,
+    directKm,
+    offTarget: stretch ? Math.abs(calculateTotalDistanceKm(winner.coords) - goalKm) / goalKm : 0,
+  };
+}
+
 /**
  * Calculate workout statistics based on activity and distance
  */
@@ -4131,6 +4435,9 @@ export async function generateFullRoute(params: {
   retryCount?: number;
   /** Time & Pace mode: the user's pace in seconds per km (used for Est. Duration). */
   userPaceSecPerKm?: number;
+  /** Point to Point: the finish (targetDistanceKm 0 = direct route, no stretching). */
+  endLocation?: LatLng;
+  endingAddress?: string;
 }): Promise<GeneratedRoute> {
   const {
     startLocation,
@@ -4144,7 +4451,30 @@ export async function generateFullRoute(params: {
     onStatus,
   } = params;
 
-  const variantKey = `${activity}_${routeType}_${startLocation.lat.toFixed(4)}_${startLocation.lng.toFixed(4)}_${targetDistanceKm.toFixed(2)}_${(gpsArtText || '').trim().toUpperCase()}`;
+  const isP2P = routeType === 'point_to_point';
+  const endLocation = params.endLocation;
+  const inMiles = unit !== 'km';
+  const fmtDist = (km: number) => `${(inMiles ? km / 1.60934 : km).toFixed(1)} ${inMiles ? 'mi' : 'km'}`;
+  let straightKm = 0;
+  if (isP2P) {
+    if (!endLocation) throw new Error('Pick an end point for your Point to Point route.');
+    straightKm = calculateDistanceMeters([startLocation.lat, startLocation.lng], [endLocation.lat, endLocation.lng]) / 1000;
+    if (straightKm < 0.15) {
+      throw new Error('Start and end are the same spot. Pick an end point farther away, or use Loop / Out & Back.');
+    }
+    if (straightKm > POINT_TO_POINT_MAX_STRAIGHT_KM) {
+      throw new Error(
+        `Start and end are ${fmtDist(straightKm)} apart in a straight line. Point to Point works up to ${fmtDist(
+          POINT_TO_POINT_MAX_STRAIGHT_KM
+        )}; pick closer points.`
+      );
+    }
+  }
+  const p2pTargetKm = isP2P && targetDistanceKm > 0 ? targetDistanceKm : null;
+
+  const variantKey = `${activity}_${routeType}_${startLocation.lat.toFixed(4)}_${startLocation.lng.toFixed(4)}_${
+    endLocation ? `${endLocation.lat.toFixed(4)}_${endLocation.lng.toFixed(4)}_` : ''
+  }${targetDistanceKm.toFixed(2)}_${(gpsArtText || '').trim().toUpperCase()}`;
   const variantIndex =
     typeof params.variantIndex === 'number'
       ? params.variantIndex
@@ -4158,13 +4488,20 @@ export async function generateFullRoute(params: {
   const isRoadBikeGen = activity === 'road_bike' || activity === 'bike';
   // ≤ 12 km: bigger areas made Postpass queries slow enough to time out (the part of a longer
   // ride outside this area is simply not checked)
-  const contextRadiusKm = Math.min(12, targetDistanceKm * 0.55 + 1);
+  // Point to Point: centred between the two points, covering both
+  const contextCenter: LatLng =
+    isP2P && endLocation
+      ? { lat: (startLocation.lat + endLocation.lat) / 2, lng: (startLocation.lng + endLocation.lng) / 2 }
+      : startLocation;
+  const contextRadiusKm = isP2P
+    ? Math.min(12, straightKm / 2 + 1.5 + (p2pTargetKm ? Math.max(0, p2pTargetKm - straightKm) * 0.35 : 0))
+    : Math.min(12, targetDistanceKm * 0.55 + 1);
   // Street context (crossings, busy roads, parking lots) for EVERY activity and route type, plus
   // the unpaved-path index for road bike. Both from Postpass, in parallel; either may fail.
   onStatus?.(isRoadBikeGen ? 'Checking road surfaces & busy streets…' : 'Checking crossings & busy streets…');
   await Promise.all([
-    isRoadBikeGen ? ensureUnpavedIndex(startLocation, contextRadiusKm) : Promise.resolve(null),
-    ensureAreaContext(startLocation, contextRadiusKm),
+    isRoadBikeGen ? ensureUnpavedIndex(contextCenter, contextRadiusKm) : Promise.resolve(null),
+    ensureAreaContext(contextCenter, contextRadiusKm),
   ]);
 
   let rawCoordinates: [number, number][] = [];
@@ -4179,7 +4516,40 @@ export async function generateFullRoute(params: {
   let computedSurfaceType: string | undefined;
   let effectiveStartLocation: LatLng = startLocation;
 
-  if (routeType === 'gps_art') {
+  if (isP2P && endLocation) {
+    const previous = lastRouteByKey.get(variantKey);
+    let r: Awaited<ReturnType<typeof generatePointToPointRoute>>;
+    try {
+      r = await generatePointToPointRoute(startLocation, endLocation, p2pTargetKm, activity, budget, variantIndex, previous);
+    } catch (err) {
+      if (err instanceof PointToPointTooShortError) {
+        throw new Error(
+          `The shortest way between these points is ${fmtDist(err.directKm)}, longer than the ${fmtDist(
+            targetDistanceKm
+          )} you set. Raise the distance or clear it to get the direct route.`
+        );
+      }
+      throw err;
+    }
+    if (p2pTargetKm && r.offTarget > Math.max(2 * distanceToleranceFraction(p2pTargetKm), 0.1)) {
+      throw new Error(
+        `Couldn't stretch the route between these points to ${fmtDist(p2pTargetKm)} — the closest was ${fmtDist(
+          calculateTotalDistanceKm(r.coordinates)
+        )}. Try a different distance, or clear it for the direct route.`
+      );
+    }
+    generationVariantMap.set(variantKey, variantIndex + 1);
+    lastRouteByKey.set(variantKey, r.coordinates);
+    rawCoordinates = r.coordinates;
+    safeCrossings = r.safeCrossings;
+    safeCrossingNodes = r.safeCrossingNodes;
+    winnerNodeIds = r.routeNodeIds;
+    technicalWarnings = r.technicalWarnings;
+    gravelFallbackUsed = r.gravelFallbackUsed;
+    safetyFallbackUsed = r.safetyFallbackUsed;
+    computedTerrainFocus = r.terrainFocus;
+    computedSurfaceType = r.surfaceType;
+  } else if (routeType === 'gps_art') {
     const airportZones: AirportZone[] = [];
     safeCrossingNodes = await discoverSafeCrossings(
       startLocation,
@@ -4295,7 +4665,7 @@ export async function generateFullRoute(params: {
 
   // Never hand back a route far from the requested distance (e.g. 13.1 mi asked, 5.2 mi found).
   // Beyond twice the normal window, explain what happened instead.
-  if (routeType !== 'gps_art') {
+  if (routeType !== 'gps_art' && !isP2P) {
     const off = Math.abs(actualDistanceKm - targetDistanceKm) / targetDistanceKm;
     if (off > Math.max(2 * distanceToleranceFraction(targetDistanceKm), 0.1)) {
       const inMi = unit !== 'km';
@@ -4410,7 +4780,7 @@ export async function generateFullRoute(params: {
     routeName?.trim() ||
     (routeType === 'gps_art'
       ? `GPS Art "${(gpsArtText || 'RUN').toUpperCase()}" (${finalStats.distanceKm} km)`
-      : `${activityLabel} ${routeType === 'loop' ? 'Loop' : 'Out & Back'} (${
+      : `${activityLabel} ${routeType === 'loop' ? 'Loop' : isP2P ? 'Point to Point' : 'Out & Back'} (${
           finalStats.distanceKm
         } km)`);
 
@@ -4436,5 +4806,9 @@ export async function generateFullRoute(params: {
       startingAddress ||
       `${effectiveStartLocation.lat.toFixed(4)}, ${effectiveStartLocation.lng.toFixed(4)}`,
     startLocation: effectiveStartLocation,
+    endLocation: isP2P ? endLocation : undefined,
+    endingAddress: isP2P
+      ? params.endingAddress || (endLocation ? `${endLocation.lat.toFixed(4)}, ${endLocation.lng.toFixed(4)}` : undefined)
+      : undefined,
   };
 }
