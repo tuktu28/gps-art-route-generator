@@ -204,7 +204,7 @@ export function detectCrossingsGeometric(ctx: AreaContext, coords: Pt[], withinK
 
 /** Metres of the route running along a highway, ramp, trunk / primary road or 4+ lane road. */
 export function majorRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number): number {
-  return alongRoute(ctx.major, coords, { maxDistM: 18, maxAngleDeg: 20, minRunM: 60, withinKm }).totalM;
+  return alongRoute(ctx.major, coords, { maxDistM: 26, maxAngleDeg: 20, minRunM: 60, withinKm }).totalM;
 }
 
 /** Metres of the route along a freeway / expressway or one of its ramps. */
@@ -223,7 +223,8 @@ export function parkingLotMetres(ctx: AreaContext, coords: Pt[], withinKm?: numb
  */
 export function busyRoadMetres(ctx: AreaContext, coords: Pt[], withinKm?: number, excludeBikeLanes = false): number {
   const index = excludeBikeLanes ? ctx.busyNoBikeLane : ctx.busy;
-  return alongRoute(index, coords, { maxDistM: 16, maxAngleDeg: 20, minRunM: 100, withinKm }).totalM;
+  // 26 m: on a wide arterial the separately mapped sidewalk sits 15–25 m from the centreline
+  return alongRoute(index, coords, { maxDistM: 26, maxAngleDeg: 20, minRunM: 100, withinKm }).totalM;
 }
 
 // ---------------------------------------------------------------------------

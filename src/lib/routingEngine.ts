@@ -2382,6 +2382,8 @@ export interface TrailSegment {
   b: [number, number];
   lengthM: number;
   weight: number;
+  /** Planning only: how strongly turnarounds / loop corners are pulled here (named greenbelts). */
+  boost?: number;
 }
 
 /**
@@ -2912,13 +2914,15 @@ export function buildGreenwaySegments(corridors: CorridorNode[], activity: Activ
     if (!types.includes(c.type) || !c.geometry || c.geometry.length < 2) continue;
     // Named greenbelts / river paths count fully; other bike paths a bit less
     const named = !!c.name && /greenbelt|greenway|riverwalk|river|esplanade|canal|creek/i.test(c.name);
+    // The greenbelt itself is what runners and road riders aim for: pull plans onto it hard
+    const boost = c.name && /greenbelt|riverwalk|river path|river trail/i.test(c.name) ? 4 : named ? 2 : 1;
     for (let i = 1; i < c.geometry.length; i++) {
       const a = c.geometry[i - 1];
       const b = c.geometry[i];
       // Run: a side path right beside a busy road is a sidewalk with a bike symbol, not a greenway
       // (counting it is how runs ended up "on the greenway" along 4-lane roads)
       if (activity === 'run' && !named && ctx && isBesideBusyRoad(ctx, a, b)) continue;
-      segs.push({ a, b, lengthM: calculateDistanceMeters(a, b), weight: named ? 1 : 0.7 });
+      segs.push({ a, b, lengthM: calculateDistanceMeters(a, b), weight: named ? 1 : 0.7, boost });
     }
   }
   return segs;
@@ -3100,7 +3104,7 @@ export function anchorCandidates(
     for (let i = 0; i < n; i++) {
       const t = (i + 0.5) / n;
       const m: [number, number] = [sg.a[0] + (sg.b[0] - sg.a[0]) * t, sg.a[1] + (sg.b[1] - sg.a[1]) * t];
-      const piece = { m, w: (sg.lengthM / n) * sg.weight };
+      const piece = { m, w: (sg.lengthM / n) * sg.weight * (sg.boost ?? 1) };
       pieces.push(piece);
       const k = key(m);
       const list = grid.get(k);
@@ -4648,19 +4652,22 @@ export async function generateComposedRoute(
   // Directions to try: network directions first (most trail / greenway), then plain compass
   // directions, rotated by variant so Regenerate shows a different route
   const directions = (distKm: number): { bearing: number; p: [number, number] }[] => {
-    const out: { bearing: number; p: [number, number] }[] = [];
-    if (segs.length > 0) {
-      for (const d of pickAnchorDirections(anchorCandidates(start, segs, distKm * 0.7, distKm * 1.3), 3, 70)) {
-        out.push({ bearing: d.bearing, p: d.p });
-      }
-    }
-    // per-activity offset: a road-bike loop and an MTB loop from one pin shouldn't be identical
+    // Network directions first. Regenerate rotates only among the strong ones (≥ half the best),
+    // so a click never swaps the greenbelt for a random compass direction.
+    const net = segs.length > 0 ? pickAnchorDirections(anchorCandidates(start, segs, distKm * 0.7, distKm * 1.3), 3, 70) : [];
+    const strong = net.filter((d) => d.density >= net[0].density * 0.5);
+    const weak = net.filter((d) => !strong.includes(d));
+    const k = strong.length > 0 ? variantIndex % strong.length : 0;
+    const out: { bearing: number; p: [number, number] }[] = [...strong.slice(k), ...strong.slice(0, k), ...weak].map((d) => ({
+      bearing: d.bearing,
+      p: d.p,
+    }));
+    // Compass directions only as a fallback (per-activity offset so road bike ≠ MTB from one pin)
     const b0 = (variantIndex * 67 + (getActivityBearingOffsetRad(activity) * 180) / Math.PI + 360) % 360;
     for (const b of [b0, b0 + 120, b0 + 240]) {
       if (out.every((o) => calculateAngleDelta(o.bearing, b) >= 60)) out.push({ bearing: b % 360, p: pointOnBearing(start, b, distKm) });
     }
-    const k = out.length > 0 ? variantIndex % out.length : 0;
-    return [...out.slice(k), ...out.slice(0, k)];
+    return out;
   };
   const farthestAlong = (bearing: number, minKm: number, maxKm: number): [number, number] | null => {
     if (segs.length === 0) return null;
@@ -4690,55 +4697,75 @@ export async function generateComposedRoute(
       if (good()) break;
     }
   } else {
+    // Corner directions are fixed on the first try; later tries only resize the triangle
+    // (secant on the routed length), so the distance converges instead of jumping between shapes.
     let sideKm = targetDistanceKm / 1.3 / 3;
-    for (let attempt = 0; attempt < 3 && !good(); attempt++) {
-      if (budget.used >= budget.maxCalls) break;
-      const dirs = directions(sideKm);
-      if (dirs.length === 0) break;
-      const A = dirs[0];
+    const firstDirs = directions(sideKm);
+    if (firstDirs.length > 0) {
+      const bA = firstDirs[0].bearing;
       // B 60° from A on the side with more network (alternating by variant when equal)
-      let B: [number, number] = pointOnBearing(start, A.bearing + (variantIndex % 2 === 0 ? 60 : -60), sideKm);
+      let turn = variantIndex % 2 === 0 ? 60 : -60;
       if (segs.length > 0) {
-        let bestScore = -1;
-        for (const turn of variantIndex % 2 === 0 ? [60, -60] : [-60, 60]) {
-          const ideal = pointOnBearing(start, A.bearing + turn, sideKm);
-          const near = anchorCandidates(start, segs, sideKm * 0.6, sideKm * 1.4).filter(
-            (c) => calculateDistanceMeters(c.p, ideal) <= sideKm * 450 && calculateDistanceMeters(c.p, A.p) >= sideKm * 500
-          )[0];
-          const score = near ? near.density : 0;
-          if (score > bestScore) {
-            bestScore = score;
-            B = near ? near.p : ideal;
+        const score = (t: number) => {
+          const ideal = pointOnBearing(start, bA + t, sideKm);
+          return anchorCandidates(start, segs, sideKm * 0.6, sideKm * 1.4)
+            .filter((c) => calculateDistanceMeters(c.p, ideal) <= sideKm * 400)
+            .reduce((m, c) => Math.max(m, c.density), 0);
+        };
+        if (score(-turn) > score(turn) * 1.2) turn = -turn;
+      }
+      // Corner near the ideal spot, on the network when there is some within a quarter side
+      const corner = (bearing: number, km: number): [number, number] => {
+        const ideal = pointOnBearing(start, bearing, km);
+        if (segs.length === 0) return ideal;
+        const near = anchorCandidates(start, segs, km * 0.7, km * 1.3).filter(
+          (c) => calculateDistanceMeters(c.p, ideal) <= km * 250
+        )[0];
+        return near ? near.p : ideal;
+      };
+      const tried: { side: number; got: number }[] = [];
+      for (let attempt = 0; attempt < 5 && !good(); attempt++) {
+        if (budget.used >= budget.maxCalls - 2) break;
+        const A = corner(bA, sideKm);
+        const B = corner(bA + turn, sideKm);
+        budget.onStatus?.(attempt === 0 ? 'Routing the loop leg by leg…' : 'Resizing the loop…');
+        const legs: LegResult[] = [];
+        for (const [a, b] of [
+          [s0, A],
+          [A, B],
+          [B, s0],
+        ] as [[number, number], [number, number]][]) {
+          const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex);
+          if (!leg) break;
+          legs.push(leg);
+        }
+        if (legs.length < 3) {
+          sideKm *= 0.85; // a corner may sit somewhere unroutable; pull the loop in a little
+          continue;
+        }
+        const joined: [number, number][] = [];
+        for (const l of legs) {
+          for (const p of l.coords) {
+            const last = joined[joined.length - 1];
+            if (!last || calculateDistanceMeters(last, p) > 1) joined.push(p);
           }
         }
-      }
-      budget.onStatus?.(attempt === 0 ? 'Routing the loop leg by leg…' : 'Resizing the loop…');
-      const legs: LegResult[] = [];
-      for (const [a, b] of [
-        [s0, A.p],
-        [A.p, B],
-        [B, s0],
-      ] as [[number, number], [number, number]][]) {
-        const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex);
-        if (!leg) break;
-        legs.push(leg);
-      }
-      if (legs.length < 3) {
-        sideKm *= 0.85; // a corner may sit somewhere unroutable; pull the loop in a little
-        continue;
-      }
-      const joined: [number, number][] = [];
-      for (const l of legs) {
-        for (const p of l.coords) {
-          const last = joined[joined.length - 1];
-          if (!last || calculateDistanceMeters(last, p) > 1) joined.push(p);
+        const coords = eliminateSpursAndInAndOuts(joined, true);
+        record(coords, mergeLegResults(legs, coords), [s0, A, B, s0]);
+        const got = calculateTotalDistanceKm(coords);
+        tried.push({ side: sideKm, got });
+        if (Math.abs(got - targetDistanceKm) / targetDistanceKm <= tol) break;
+        let next = sideKm * (targetDistanceKm / Math.max(0.2, got));
+        if (tried.length >= 2) {
+          const p0 = tried[tried.length - 2];
+          const p1 = tried[tried.length - 1];
+          if (Math.abs(p1.got - p0.got) > 0.05 && Math.abs(p1.side - p0.side) > 1e-3) {
+            const secant = p1.side + ((targetDistanceKm - p1.got) * (p1.side - p0.side)) / (p1.got - p0.got);
+            if (secant > 0) next = secant;
+          }
         }
+        sideKm = Math.max(sideKm * 0.5, Math.min(sideKm * 1.8, next));
       }
-      const coords = eliminateSpursAndInAndOuts(joined, true);
-      record(coords, mergeLegResults(legs, coords), [s0, A.p, B, s0]);
-      const got = calculateTotalDistanceKm(coords);
-      if (Math.abs(got - targetDistanceKm) / targetDistanceKm <= tol) break;
-      sideKm = Math.max(0.2, Math.min(sideKm * 2, sideKm * (targetDistanceKm / Math.max(0.2, got))));
     }
   }
 
@@ -5320,7 +5347,7 @@ export async function generateFullRoute(params: {
           targetDistanceKm,
           routeType as 'loop' | 'out_and_back',
           activity,
-          createRoutingBudget(28, onStatus),
+          createRoutingBudget(36, onStatus),
           v
         );
       } catch (err) {
