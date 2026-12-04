@@ -154,9 +154,11 @@ const parkPaths = Array.from({ length: 30 }, (_, k) =>
 );
 
 describe('Run at Pin (43.5833, -116.1882): heads for the greenbelt 2.4 km away', () => {
-  it('a 10 km run loop spends a real share of its distance on the greenbelt', async () => {
+  it('a 10 km run loop spends a real share of its distance on the greenbelt, crossing only at lights', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    stub({ greenways: [...parkPaths, ...greenbeltFeatures], context: [arterial, pointF(50, 'signal', pt(0, 600), { highway: 'traffic_signals' })] });
+    // Signals every 1.6 km along the arterial (as on Broadway): a greenbelt loop can cross at lights
+    const signals = [-3200, -1600, 0, 1600, 3200].map((x, k) => pointF(50 + k, 'signal', pt(x, 600), { highway: 'traffic_signals' }));
+    stub({ greenways: [...parkPaths, ...greenbeltFeatures], context: [arterial, ...signals] });
     const route = await generateFullRoute({
       startLocation: PIN,
       startingAddress: 'Pin',
@@ -164,6 +166,8 @@ describe('Run at Pin (43.5833, -116.1882): heads for the greenbelt 2.4 km away',
       routeType: 'loop',
       targetDistanceKm: 10,
     });
+    // ...and only crosses the 4-lane road at a light
+    expect(detectCrossingsGeometric(ctxOf([arterial, ...signals]), route.coordinates).filter((c) => c.type === 'uncontrolled')).toHaveLength(0);
     const onGreenbelt = route.coordinates.filter((c) => Math.abs((c[0] - PIN.lat) * 111320 - 2400) < 30);
     // distance along the greenbelt (consecutive points both on it)
     let gbM = 0;
