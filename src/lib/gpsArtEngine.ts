@@ -2,6 +2,7 @@ import { ActivityType, LatLng, SafeCrossing } from '../types/route';
 import { distanceToleranceFraction } from './distanceTolerance';
 import { CONTINUOUS_GLYPHS } from './glyphEngine';
 import { formatOverpassBbox, queryOverpassJson, RoutingBudget } from './net/throttle';
+import { postpassEnvelope, postpassToOverpassElements, queryPostpass } from './net/postpass';
 import {
   classifyOsmWayTags,
   isWayAllowedForActivity,
@@ -395,9 +396,485 @@ async function fetchUsableStreetSegments(
   return segments;
 }
 
+// ===========================================================================
+// GPS Art planner (update 18)
+//
+// 1. The word becomes ONE continuous pen path (letters drawn from block glyphs that start and end
+//    on the baseline or top line, joined by short connectors; retracing a stroke is allowed).
+// 2. Street data (Postpass first, Overpass fallback) gives the grid angle and a spatial index.
+// 3. Thousands of placements (offset, size, letter width) are scored locally against the
+//    streets: how much of every stroke runs ON a street going the same way. No routing calls.
+// 4. The best placements are routed through dense waypoints snapped onto those streets, so the
+//    router has to follow the strokes; the routed line is scored against the ideal letters.
+// 5. Size is recalibrated until the routed distance lands on the target.
+// Everything returned is the router's real path; nothing is drawn on top of the map.
+// ===========================================================================
+
+type Lvl = 'b' | 't';
+interface ArtGlyphVariant {
+  pts: [number, number][];
+  s: Lvl;
+  e: Lvl;
+  /** Extra strokes this variant draws that aren't part of the letter (0 = clean). */
+  pen: number;
+}
+const gv = (pts: [number, number][], pen = 0): ArtGlyphVariant => ({
+  pts,
+  s: pts[0][1] >= 0.5 ? 't' : 'b',
+  e: pts[pts.length - 1][1] >= 0.5 ? 't' : 'b',
+  pen,
+});
+
+/** Block glyphs, height 1. Each starts at x = 0 on the baseline (b) or top line (t). */
+export const ART_GLYPHS: Record<string, ArtGlyphVariant[]> = {
+  A: [gv([[0, 0], [0, 1], [1, 1], [1, 0.5], [0, 0.5], [1, 0.5], [1, 0]])],
+  B: [gv([[0, 0], [0, 1], [0.8, 1], [0.8, 0.5], [0, 0.5], [1, 0.5], [1, 0], [0, 0], [1, 0]])],
+  C: [gv([[0, 0], [0, 1], [1, 1], [0, 1], [0, 0], [1, 0]]), gv([[0, 1], [0, 0], [1, 0], [0, 0], [0, 1], [1, 1]])],
+  D: [gv([[0, 0], [0, 1], [0.7, 1], [1, 0.7], [1, 0.3], [0.7, 0], [0, 0], [0.7, 0]])],
+  E: [gv([[0, 0], [0, 1], [1, 1], [0, 1], [0, 0.5], [0.8, 0.5], [0, 0.5], [0, 0], [1, 0]])],
+  F: [gv([[0, 1], [0, 0], [0, 0.5], [0.8, 0.5], [0, 0.5], [0, 1], [1, 1]]), gv([[0, 0], [0, 1], [1, 1], [0, 1], [0, 0.5], [0.8, 0.5], [0, 0.5], [0, 0], [1, 0]], 1)],
+  G: [gv([[0, 0], [0, 1], [1, 1], [0, 1], [0, 0], [1, 0], [1, 0.5], [0.5, 0.5], [1, 0.5], [1, 0]])],
+  H: [gv([[0, 0], [0, 1], [0, 0.5], [1, 0.5], [1, 1], [1, 0]]), gv([[0, 1], [0, 0], [0, 0.5], [1, 0.5], [1, 0], [1, 1]])],
+  I: [gv([[0, 0], [0.5, 0], [0.5, 1], [0, 1], [1, 1], [0.5, 1], [0.5, 0], [1, 0]]), gv([[0, 1], [0.5, 1], [0.5, 0], [0, 0], [1, 0], [0.5, 0], [0.5, 1], [1, 1]])],
+  J: [gv([[0, 0], [0, 0.3], [0, 0], [1, 0], [1, 1], [1, 0]])],
+  K: [gv([[0, 0], [0, 1], [0, 0.5], [1, 1], [0, 0.5], [1, 0]]), gv([[0, 1], [0, 0], [0, 0.5], [1, 0], [0, 0.5], [1, 1]])],
+  L: [gv([[0, 0], [0, 1], [0, 0], [1, 0]])],
+  M: [gv([[0, 0], [0, 1], [0.5, 0.5], [1, 1], [1, 0]])],
+  N: [gv([[0, 0], [0, 1], [1, 0], [1, 1], [1, 0]]), gv([[0, 1], [0, 0], [0, 1], [1, 0], [1, 1]])],
+  O: [gv([[0, 0], [0, 1], [1, 1], [1, 0], [0, 0], [1, 0]]), gv([[0, 1], [0, 0], [1, 0], [1, 1], [0, 1], [1, 1]])],
+  P: [gv([[0, 1], [0, 0], [0, 0.5], [1, 0.5], [1, 1], [0, 1], [1, 1]]), gv([[0, 0], [0, 1], [1, 1], [1, 0.5], [0, 0.5], [0, 0], [1, 0]], 1)],
+  Q: [gv([[0, 0], [0, 1], [1, 1], [1, 0], [0, 0], [1, 0], [0.6, 0.4], [1, 0]])],
+  R: [gv([[0, 0], [0, 1], [1, 1], [1, 0.5], [0, 0.5], [1, 0]])],
+  S: [gv([[0, 0], [1, 0], [1, 0.5], [0, 0.5], [0, 1], [1, 1]])],
+  T: [gv([[0, 1], [0.5, 1], [0.5, 0], [0.5, 1], [1, 1]])],
+  U: [gv([[0, 1], [0, 0], [1, 0], [1, 1]]), gv([[0, 0], [0, 1], [0, 0], [1, 0], [1, 1], [1, 0]])],
+  V: [gv([[0, 1], [0.5, 0], [1, 1]])],
+  W: [gv([[0, 1], [0.25, 0], [0.5, 0.6], [0.75, 0], [1, 1]])],
+  X: [gv([[0, 0], [1, 1], [0.5, 0.5], [0, 1], [0.5, 0.5], [1, 0]])],
+  Y: [gv([[0, 1], [0.5, 0.5], [0.5, 0], [0.5, 0.5], [1, 1]])],
+  Z: [gv([[0, 1], [1, 1], [0, 0], [1, 0]])],
+  '0': [gv([[0, 0], [0, 1], [1, 1], [1, 0], [0, 0], [1, 0]])],
+  '1': [gv([[0, 0], [0.5, 0], [0.5, 1], [0.2, 0.8], [0.5, 1], [0.5, 0], [1, 0]])],
+  '2': [gv([[0, 1], [1, 1], [1, 0.5], [0, 0.5], [0, 0], [1, 0]])],
+  '3': [gv([[0, 1], [1, 1], [1, 0.5], [0.3, 0.5], [1, 0.5], [1, 0], [0, 0], [1, 0]])],
+  '4': [gv([[0, 1], [0, 0.5], [1, 0.5], [1, 1], [1, 0]])],
+  '5': [gv([[0, 1], [1, 1], [0, 1], [0, 0.5], [1, 0.5], [1, 0], [0, 0], [1, 0]])],
+  '6': [gv([[0, 0], [0, 1], [1, 1], [0, 1], [0, 0], [1, 0], [1, 0.5], [0, 0.5], [1, 0.5], [1, 0]])],
+  '7': [gv([[0, 1], [1, 1], [0.4, 0]])],
+  '8': [gv([[0, 0], [0, 1], [1, 1], [1, 0.5], [0, 0.5], [1, 0.5], [1, 0], [0, 0], [1, 0]])],
+  '9': [gv([[0, 1], [1, 1], [1, 0.5], [0, 0.5], [0, 1], [1, 1], [1, 0]])],
+  ' ': [gv([[0, 0], [0.6, 0]]), gv([[0, 1], [0.6, 1]])],
+};
+
+const LETTER_WIDTH = 0.7; // × height
+const LETTER_GAP = 0.35; // × height
+
 /**
- * Generates real-road-snapped GPS Art using local street-grid alignment,
- * local candidate scoring (0 routing calls), and Fréchet-verified routing (C-9, D3).
+ * The whole word as one pen path in letter units (height 1, x to the right, y up), with the
+ * variant of each glyph chosen so letters join cleanly (baseline-to-baseline or top-to-top).
+ */
+export function buildArtPenPath(text: string): { pts: [number, number][]; vertexIdx: Set<number>; tokens: string[] } {
+  const clean = (text || '').trim().toUpperCase() || 'RUN';
+  if (SPECIAL_ART_SHAPES.has(clean)) {
+    const shape = CONTINUOUS_GLYPHS[clean] || CONTINUOUS_GLYPHS['HEART'];
+    const pts = shape.map(([x, y]) => [x * 1.15, y] as [number, number]);
+    return { pts, vertexIdx: new Set(pts.map((_, i) => i)), tokens: [clean] };
+  }
+  const tokens = clean.replace(/[^A-Z0-9 ]/g, '').split('');
+  if (tokens.length === 0) tokens.push('R', 'U', 'N');
+  const options = tokens.map((t) => ART_GLYPHS[t] ?? ART_GLYPHS['O']);
+  // DP over variants: cost = variant pen + 0.6 for a connector that jumps between lines
+  const cost: number[][] = options.map((o) => o.map(() => Infinity));
+  const prev: number[][] = options.map((o) => o.map(() => -1));
+  options[0].forEach((v, j) => (cost[0][j] = v.pen + (v.s === 't' ? 0.05 : 0)));
+  for (let i = 1; i < options.length; i++) {
+    options[i].forEach((v, j) => {
+      options[i - 1].forEach((u, k) => {
+        const c = cost[i - 1][k] + v.pen + (u.e === v.s ? 0 : 0.6);
+        if (c < cost[i][j]) {
+          cost[i][j] = c;
+          prev[i][j] = k;
+        }
+      });
+    });
+  }
+  const last = options.length - 1;
+  let j = cost[last].indexOf(Math.min(...cost[last]));
+  const chosen: ArtGlyphVariant[] = [];
+  for (let i = last; i >= 0; i--) {
+    chosen.unshift(options[i][j]);
+    j = prev[i][j];
+  }
+  const pts: [number, number][] = [];
+  const vertexIdx = new Set<number>();
+  let cursor = 0;
+  chosen.forEach((v) => {
+    const w = Math.max(...v.pts.map((p) => p[0]));
+    for (const [x, y] of v.pts) {
+      vertexIdx.add(pts.length);
+      pts.push([cursor + x * LETTER_WIDTH, y]);
+    }
+    cursor += Math.max(0.3, w) * LETTER_WIDTH + LETTER_GAP;
+  });
+  return { pts, vertexIdx, tokens };
+}
+
+/** Local metric frame around an origin (metres east, metres north). */
+interface Frame {
+  lat0: number;
+  lng0: number;
+  mLat: number;
+  mLng: number;
+}
+const makeFrame = (o: LatLng): Frame => ({
+  lat0: o.lat,
+  lng0: o.lng,
+  mLat: 111132,
+  mLng: 111320 * Math.cos((o.lat * Math.PI) / 180),
+});
+const toXY = (f: Frame, p: [number, number]): [number, number] => [(p[1] - f.lng0) * f.mLng, (p[0] - f.lat0) * f.mLat];
+const toLL = (f: Frame, q: [number, number]): [number, number] => [f.lat0 + q[1] / f.mLat, f.lng0 + q[0] / f.mLng];
+
+interface XYSeg {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  ux: number; // unit direction
+  uy: number;
+  len: number;
+}
+class SegGrid {
+  cell = 40;
+  map = new Map<string, XYSeg[]>();
+  count = 0;
+  constructor(segs: XYSeg[]) {
+    for (const s of segs) {
+      const n = Math.max(1, Math.ceil(s.len / this.cell));
+      const keys = new Set<string>();
+      for (let i = 0; i <= n; i++) {
+        const t = i / n;
+        keys.add(this.key(s.ax + (s.bx - s.ax) * t, s.ay + (s.by - s.ay) * t));
+      }
+      for (const k of keys) {
+        const l = this.map.get(k);
+        if (l) l.push(s);
+        else this.map.set(k, [s]);
+      }
+      this.count++;
+    }
+  }
+  key(x: number, y: number) {
+    return `${Math.floor(x / this.cell)}_${Math.floor(y / this.cell)}`;
+  }
+  /** Nearest segment to (x, y) within maxD; with a direction, only roughly parallel ones count. */
+  nearest(x: number, y: number, maxD: number, dir?: [number, number], maxAngleDeg = 22) {
+    const cx = Math.floor(x / this.cell);
+    const cy = Math.floor(y / this.cell);
+    const r = Math.ceil(maxD / this.cell);
+    const cosMax = Math.cos((maxAngleDeg * Math.PI) / 180);
+    let best: { d: number; px: number; py: number; s: XYSeg } | null = null;
+    for (let i = -r; i <= r; i++) {
+      for (let k = -r; k <= r; k++) {
+        const list = this.map.get(`${cx + i}_${cy + k}`);
+        if (!list) continue;
+        for (const s of list) {
+          if (dir && Math.abs(s.ux * dir[0] + s.uy * dir[1]) < cosMax) continue;
+          const t = Math.max(0, Math.min(1, ((x - s.ax) * s.ux + (y - s.ay) * s.uy) / Math.max(1e-6, s.len)));
+          const px = s.ax + (s.bx - s.ax) * t;
+          const py = s.ay + (s.by - s.ay) * t;
+          const d = Math.hypot(x - px, y - py);
+          if (d <= maxD && (!best || d < best.d)) best = { d, px, py, s };
+        }
+      }
+    }
+    return best;
+  }
+}
+
+/** Samples a polyline every `stepM` metres: points with the local stroke direction. */
+function sampleXY(pts: [number, number][], stepM: number): { x: number; y: number; dir: [number, number]; vertex: boolean }[] {
+  const out: { x: number; y: number; dir: [number, number]; vertex: boolean }[] = [];
+  for (let i = 1; i < pts.length; i++) {
+    const [ax, ay] = pts[i - 1];
+    const [bx, by] = pts[i];
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 1e-6) continue;
+    const dir: [number, number] = [(bx - ax) / len, (by - ay) / len];
+    const n = Math.max(1, Math.round(len / stepM));
+    for (let k = 0; k < n; k++) {
+      const t = k / n;
+      out.push({ x: ax + (bx - ax) * t, y: ay + (by - ay) * t, dir, vertex: k === 0 });
+    }
+  }
+  const l = pts[pts.length - 1];
+  const p = pts[pts.length - 2] ?? l;
+  const len = Math.hypot(l[0] - p[0], l[1] - p[1]) || 1;
+  out.push({ x: l[0], y: l[1], dir: [(l[0] - p[0]) / len, (l[1] - p[1]) / len], vertex: true });
+  return out;
+}
+
+const polyLenM = (pts: [number, number][]) => {
+  let m = 0;
+  for (let i = 1; i < pts.length; i++) m += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return m;
+};
+
+interface ArtPlacement {
+  /** Pen path in the local metric frame. */
+  xy: [number, number][];
+  heightM: number;
+  widthMul: number;
+  angleDeg: number;
+  shift: [number, number];
+  fit: number;
+}
+
+/** Street lines in the text frame (rotated so letters are upright): vertical and horizontal. */
+interface TextLines {
+  v: { t: number; lo: number; hi: number }[]; // sorted by t (= x of a vertical street)
+  h: { t: number; lo: number; hi: number }[]; // sorted by t (= y of a horizontal street)
+}
+function textLinesFor(segs: XYSeg[], angleDeg: number): TextLines {
+  const a = (angleDeg * Math.PI) / 180;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const cosTol = Math.cos((14 * Math.PI) / 180);
+  const v: TextLines['v'] = [];
+  const h: TextLines['h'] = [];
+  for (const g of segs) {
+    const ax = g.ax * c + g.ay * s;
+    const ay = -g.ax * s + g.ay * c;
+    const bx = g.bx * c + g.by * s;
+    const by = -g.bx * s + g.by * c;
+    const ux = (bx - ax) / g.len;
+    const uy = (by - ay) / g.len;
+    if (Math.abs(uy) >= cosTol) v.push({ t: (ax + bx) / 2, lo: Math.min(ay, by), hi: Math.max(ay, by) });
+    else if (Math.abs(ux) >= cosTol) h.push({ t: (ay + by) / 2, lo: Math.min(ax, bx), hi: Math.max(ax, bx) });
+  }
+  v.sort((p, q) => p.t - q.t);
+  h.sort((p, q) => p.t - q.t);
+  return { v, h };
+}
+function lowerBound(list: { t: number }[], t: number): number {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].t < t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+/** Share of [lo, hi] covered by street pieces lying within ±tol of line position `pos`. */
+function lineCoverage(list: { t: number; lo: number; hi: number }[], pos: number, lo: number, hi: number, tol = 12): number {
+  const span = hi - lo;
+  if (span <= 1) return 1;
+  const parts: [number, number][] = [];
+  for (let i = lowerBound(list, pos - tol); i < list.length && list[i].t <= pos + tol; i++) {
+    const a = Math.max(lo, list[i].lo);
+    const b = Math.min(hi, list[i].hi);
+    if (b > a) parts.push([a, b]);
+  }
+  parts.sort((p, q) => p[0] - q[0]);
+  let covered = 0;
+  let end = lo;
+  for (const [a, b] of parts) {
+    if (b <= end) continue;
+    covered += b - Math.max(a, end);
+    end = b;
+  }
+  return covered / span;
+}
+
+/**
+ * Moves every straight stroke of the word onto the nearest street running the same way,
+ * keeping stroke order (letters never collapse into each other). Strokes with no street
+ * nearby stay where they are. Returns the bent path in the text frame.
+ */
+function bendOntoStreets(pathT: [number, number][], lines: TextLines, letterW: number, letterH: number): { pts: [number, number][]; moved: number } {
+  // Positions used by vertical strokes (x) and horizontal strokes (y), with the span each needs
+  const need = (axis: 0 | 1) => {
+    const m = new Map<number, { lo: number; hi: number }>();
+    for (let i = 1; i < pathT.length; i++) {
+      const p = pathT[i - 1];
+      const q = pathT[i];
+      const other = 1 - axis;
+      if (Math.abs(p[axis] - q[axis]) < 0.5 && Math.abs(p[other] - q[other]) > 1) {
+        const key = Math.round(p[axis] * 10) / 10;
+        const r = m.get(key) ?? { lo: Infinity, hi: -Infinity };
+        r.lo = Math.min(r.lo, p[other], q[other]);
+        r.hi = Math.max(r.hi, p[other], q[other]);
+        m.set(key, r);
+      }
+    }
+    return [...m.entries()].sort((a, b) => a[0] - b[0]).map(([pos, r]) => ({ pos, ...r }));
+  };
+  const assign = (needs: { pos: number; lo: number; hi: number }[], list: TextLines['v'], window: number, scale: number) => {
+    // candidates per needed line: nearby street positions (clustered) + "stay put"
+    const cands = needs.map((n) => {
+      const out: { pos: number; cost: number }[] = [{ pos: n.pos, cost: 0.9 }];
+      const seen: number[] = [];
+      for (let i = lowerBound(list, n.pos - window); i < list.length && list[i].t <= n.pos + window; i++) {
+        const t = list[i].t;
+        if (seen.some((x) => Math.abs(x - t) < 8)) continue;
+        seen.push(t);
+        const cov = lineCoverage(list, t, n.lo, n.hi);
+        if (cov < 0.4) continue;
+        out.push({ pos: t, cost: Math.abs(t - n.pos) / scale + (1 - cov) * 0.8 });
+      }
+      return out.sort((a, b) => a.cost - b.cost).slice(0, 7);
+    });
+    // ordered DP: positions must keep their order with a minimum gap
+    const n = needs.length;
+    const best: number[][] = cands.map((c) => c.map(() => Infinity));
+    const from: number[][] = cands.map((c) => c.map(() => -1));
+    cands[0]?.forEach((c, j) => (best[0][j] = c.cost));
+    for (let i = 1; i < n; i++) {
+      const minGap = Math.max(20, (needs[i].pos - needs[i - 1].pos) * 0.35);
+      cands[i].forEach((c, j) => {
+        cands[i - 1].forEach((p, k) => {
+          if (c.pos - p.pos < minGap) return;
+          const v = best[i - 1][k] + c.cost;
+          if (v < best[i][j]) {
+            best[i][j] = v;
+            from[i][j] = k;
+          }
+        });
+      });
+    }
+    const map: [number, number][] = needs.map((nd) => [nd.pos, nd.pos]);
+    if (n === 0) return map;
+    let j = best[n - 1].indexOf(Math.min(...best[n - 1]));
+    if (!Number.isFinite(best[n - 1][j])) return map;
+    for (let i = n - 1; i >= 0; i--) {
+      map[i] = [needs[i].pos, cands[i][j].pos];
+      j = from[i][j];
+    }
+    return map;
+  };
+  const remap = (map: [number, number][], v: number) => {
+    if (map.length === 0) return v;
+    if (v <= map[0][0]) return v + (map[0][1] - map[0][0]);
+    if (v >= map[map.length - 1][0]) return v + (map[map.length - 1][1] - map[map.length - 1][0]);
+    for (let i = 1; i < map.length; i++) {
+      if (v <= map[i][0]) {
+        const [x0, y0] = map[i - 1];
+        const [x1, y1] = map[i];
+        return y0 + ((v - x0) / (x1 - x0 || 1)) * (y1 - y0);
+      }
+    }
+    return v;
+  };
+  const xMap = assign(need(0), lines.v, Math.max(60, letterW * 0.6), Math.max(60, letterW));
+  const yMap = assign(need(1), lines.h, Math.max(50, letterH * 0.3), Math.max(60, letterH));
+  let moved = 0;
+  const pts = pathT.map(([x, y]) => {
+    const nx = remap(xMap, x);
+    const ny = remap(yMap, y);
+    moved += Math.hypot(nx - x, ny - y);
+    return [nx, ny] as [number, number];
+  });
+  return { pts, moved: moved / Math.max(1, pathT.length) };
+}
+
+/** Places the unit pen path: start point at `origin + shift`, rotated to the grid. */
+function placePath(unit: [number, number][], heightM: number, widthMul: number, angleDeg: number, shift: [number, number]): [number, number][] {
+  const a = (angleDeg * Math.PI) / 180;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const x0 = unit[0][0];
+  const y0 = unit[0][1];
+  return unit.map(([x, y]) => {
+    const lx = (x - x0) * heightM * widthMul;
+    const ly = (y - y0) * heightM;
+    return [lx * c - ly * s + shift[0], lx * s + ly * c + shift[1]];
+  });
+}
+
+/** Share (0–1) of the stroke length lying on a street that runs the same way. */
+function strokeFit(grid: SegGrid, xy: [number, number][], tolM = 22): number {
+  // ≤ ~220 samples per placement keeps thousands of placements fast on long routes
+  const samples = sampleXY(xy, Math.max(25, polyLenM(xy) / 220));
+  let hit = 0;
+  for (const p of samples) {
+    if (grid.nearest(p.x, p.y, tolM, p.dir)) hit += 1;
+    else if (grid.nearest(p.x, p.y, tolM * 0.6)) hit += 0.35; // crossing a street at a corner
+  }
+  return samples.length > 0 ? hit / samples.length : 0;
+}
+
+/** Symmetric match (0–100) between the routed line and the ideal pen path. */
+export function artShapeFidelity(idealXY: [number, number][], routedXY: [number, number][], heightM: number): number {
+  const tol = Math.max(35, heightM * 0.12);
+  const segsOf = (pts: [number, number][]): XYSeg[] => {
+    const out: XYSeg[] = [];
+    for (let i = 1; i < pts.length; i++) {
+      const [ax, ay] = pts[i - 1];
+      const [bx, by] = pts[i];
+      const len = Math.hypot(bx - ax, by - ay);
+      if (len < 1e-6) continue;
+      out.push({ ax, ay, bx, by, ux: (bx - ax) / len, uy: (by - ay) / len, len });
+    }
+    return out;
+  };
+  const gIdeal = new SegGrid(segsOf(idealXY));
+  const gRoute = new SegGrid(segsOf(routedXY));
+  const frac = (from: [number, number][], grid: SegGrid) => {
+    const s = sampleXY(from, 20);
+    return s.filter((p) => grid.nearest(p.x, p.y, tol)).length / Math.max(1, s.length);
+  };
+  const coverage = frac(idealXY, gRoute); // every stroke drawn
+  const precision = frac(routedXY, gIdeal); // no wandering off the letters
+  return Math.round(100 * (0.55 * coverage + 0.45 * precision));
+}
+
+/** Street segments for GPS Art: Postpass first (Overpass is often down), Overpass second. */
+async function fetchArtStreetSegments(
+  center: LatLng,
+  radiusMeters: number,
+  activity: ActivityType,
+  isInAirportBoundary?: (pt: [number, number]) => boolean
+): Promise<RoadSegment[]> {
+  const toSegs = (elements: any[]): RoadSegment[] => {
+    const segments: RoadSegment[] = [];
+    for (const el of elements || []) {
+      if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) continue;
+      const tags = el.tags || {};
+      if (/motorway|trunk|construction|proposed/.test(tags.highway || '')) continue;
+      if (/parking_aisle|driveway|drive-through/.test(tags.service || '')) continue;
+      // Art follows every street the router will use: avenues (primary / secondary) included,
+      // since runs use their sidewalks. Only freeways, and dirt for road bikes, are out.
+      const cls = classifyOsmWayTags(tags);
+      if (cls.isMotorwayOrTrunk) continue;
+      if ((activity === 'road_bike' || activity === 'bike') && cls.isUnpaved) continue;
+      if (cls.isSidewalk && activity !== 'hike') continue;
+      for (let i = 0; i < el.geometry.length - 1; i++) {
+        const a: [number, number] = [el.geometry[i].lat, el.geometry[i].lon];
+        const b: [number, number] = [el.geometry[i + 1].lat, el.geometry[i + 1].lon];
+        if (isInAirportBoundary && (isInAirportBoundary(a) || isInAirportBoundary(b))) continue;
+        segments.push({ a, b });
+      }
+    }
+    return segments;
+  };
+  const env = postpassEnvelope(center, radiusMeters / 1000);
+  const sql = `SELECT osm_type, osm_id, jsonb_build_object('highway', tags->>'highway', 'service', tags->>'service',
+    'footway', tags->>'footway', 'foot', tags->>'foot', 'bicycle', tags->>'bicycle', 'access', tags->>'access',
+    'surface', tags->>'surface', 'sidewalk', tags->>'sidewalk', 'name', tags->>'name') AS tags,
+  ST_SimplifyPreserveTopology(geom, 0.00001) AS geom
+FROM postpass_line
+WHERE geom && ${env} AND tags->>'highway' IN ('primary','primary_link','secondary','secondary_link','tertiary',
+  'tertiary_link','unclassified','residential','living_street','pedestrian','service','footway','path','cycleway','track')
+LIMIT 15000`;
+  const fc = await queryPostpass(sql, { timeoutMs: 12000 });
+  const fromPostpass = fc ? toSegs(postpassToOverpassElements(fc)) : [];
+  if (fromPostpass.length > 0) return fromPostpass;
+  return fetchUsableStreetSegments(center, radiusMeters, activity, isInAirportBoundary);
+}
+
+/**
+ * Generates GPS Art that is a real, rideable / runnable route along streets.
  */
 export async function generateRoadGpsArtRoute(params: {
   start: LatLng;
@@ -405,281 +882,203 @@ export async function generateRoadGpsArtRoute(params: {
   targetDistanceKm: number;
   activity: ActivityType;
   budget: RoutingBudget;
-  routeWaypointsFn: (
-    waypoints: [number, number][]
-  ) => Promise<GpsArtRouteCandidateResult | null>;
+  routeWaypointsFn: (waypoints: [number, number][]) => Promise<GpsArtRouteCandidateResult | null>;
   isInAirportBoundary?: (pt: [number, number]) => boolean;
   preloadedSegments?: RoadSegment[];
   variantIndex?: number;
 }): Promise<GpsArtResult> {
-  const {
-    start,
-    text,
-    targetDistanceKm,
-    activity,
-    budget,
-    routeWaypointsFn,
-    isInAirportBoundary,
-    preloadedSegments,
-    variantIndex = 0,
-  } = params;
-
-  const clean = text.trim().toUpperCase() || 'RUN';
-  const isSpecialShape = SPECIAL_ART_SHAPES.has(clean);
-  const tokens = isSpecialShape ? [clean] : clean.replace(/[^A-Z0-9 ]/g, '').split('');
-  if (tokens.length === 0) tokens.push('R', 'U', 'N');
-
-  budget.onStatus?.('Scanning local street grid for GPS Art…');
-
-  // ±0.1 mi on short routes, widening to ±5% at 10 mi+
+  const { start, text, targetDistanceKm, activity, budget, routeWaypointsFn, isInAirportBoundary, preloadedSegments } = params;
+  const variantIndex = params.variantIndex ?? 0;
   const distTolerance = distanceToleranceFraction(targetDistanceKm);
-  const queryRadiusM = Math.min(5500, Math.max(1400, Math.round(targetDistanceKm * 500)));
-  const segments =
-    preloadedSegments ??
-    (await fetchUsableStreetSegments(start, queryRadiusM, activity, isInAirportBoundary));
+  const pen = buildArtPenPath(text);
+  const unitLen = polyLenM(pen.pts); // in letter heights
+  const unitWidth = Math.max(...pen.pts.map((p) => p[0])) - Math.min(...pen.pts.map((p) => p[0]));
+  // Routed GPS art runs ~12% longer than the pen path (corners, snapping)
+  let heightM = (targetDistanceKm * 1000) / (unitLen * 1.12);
 
-  // Measure base geometric length at scale = 1.0 km
-  const unitBuild = buildGridAlignedWaypoints(clean, start, 1.0, 0);
-  const baseGeometricKm = Math.max(0.4, polylineLengthKm(unitBuild.waypoints));
-  const initialScaleKm = Math.max(0.08, (targetDistanceKm / baseGeometricKm) * 0.78);
-
-  // Dominant grid direction; D3 allows ±15° rotation around grid direction
-  const gridAngleDeg = measureDominantGridBearingDeg(segments);
-  const baseAngles = [gridAngleDeg, gridAngleDeg - 12, gridAngleDeg + 12];
-  const angleShift = variantIndex % baseAngles.length;
-  const angleCandidates = [
-    ...baseAngles.slice(angleShift),
-    ...baseAngles.slice(0, angleShift),
-  ];
-  const scaleMultipliers = [0.8, 1.0, 1.22];
-
-  // Try start pin first, plus nearby shifts up to ~750m (~0.5 mi) if street grid fits better
-  const latRad = (start.lat * Math.PI) / 180;
-  const mPerDegLat = 111132;
-  const mPerDegLng = 111320 * Math.cos(latRad);
-  const baseOffsetsM: [number, number][] = [
-    [0, 0],
-    [350, 0],
-    [-350, 0],
-    [0, 350],
-    [0, -350],
-    [650, 350],
-    [-650, -350],
-  ];
-  const activityOffsetShift =
-    activity === 'road_bike' || activity === 'bike'
-      ? 1
-      : activity === 'mountain_bike'
-      ? 2
-      : activity === 'hike'
-      ? 3
-      : 0;
-  const offsetShift = (variantIndex + activityOffsetShift) % baseOffsetsM.length;
-  const offsetsM = [
-    ...baseOffsetsM.slice(offsetShift),
-    ...baseOffsetsM.slice(0, offsetShift),
-  ];
-
-  interface LocalPlacement {
-    anchor: LatLng;
-    scaleKm: number;
-    angleDeg: number;
-    waypoints: [number, number][];
-    letterHeightM: number;
-    localScore: number;
-    offsetM: number;
+  budget.onStatus?.('Reading the street grid for GPS Art…');
+  const radiusM = Math.min(6000, Math.max(900, heightM * Math.max(unitWidth, 1) + 600));
+  const segments = preloadedSegments ?? (await fetchArtStreetSegments(start, radiusM, activity, isInAirportBoundary));
+  const frame = makeFrame(start);
+  const xySegs: XYSeg[] = [];
+  for (const s of segments) {
+    const [ax, ay] = toXY(frame, s.a);
+    const [bx, by] = toXY(frame, s.b);
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 3) continue;
+    xySegs.push({ ax, ay, bx, by, ux: (bx - ax) / len, uy: (by - ay) / len, len });
   }
+  const grid = new SegGrid(xySegs);
+  const hasStreets = grid.count > 20;
+  const gridAngle = hasStreets ? measureDominantGridBearingDeg(segments) : 0;
 
-  const placements: LocalPlacement[] = [];
+  // Street lines per text angle (cached)
+  const linesCache = new Map<number, TextLines>();
+  const linesFor = (angleDeg: number) => {
+    let l = linesCache.get(angleDeg);
+    if (!l) {
+      l = textLinesFor(xySegs, angleDeg);
+      linesCache.set(angleDeg, l);
+    }
+    return l;
+  };
+  /** Pen path laid out at height h, bent onto the streets, in the local metric frame. */
+  const layout = (h: number, widthMul: number, angleDeg: number, shift: [number, number]) => {
+    const a = (angleDeg * Math.PI) / 180;
+    const c = Math.cos(a);
+    const sn = Math.sin(a);
+    const sT: [number, number] = [shift[0] * c + shift[1] * sn, -shift[0] * sn + shift[1] * c];
+    const x0 = pen.pts[0][0];
+    const y0 = pen.pts[0][1];
+    const pathT = pen.pts.map(([x, y]) => [(x - x0) * h * widthMul + sT[0], (y - y0) * h + sT[1]] as [number, number]);
+    const bent = hasStreets ? bendOntoStreets(pathT, linesFor(angleDeg), h * widthMul * LETTER_WIDTH, h) : { pts: pathT, moved: 0 };
+    const xy = bent.pts.map(([tx, ty]) => [tx * c - ty * sn, tx * sn + ty * c] as [number, number]);
+    return { xy, moved: bent.moved };
+  };
 
-  for (let oIdx = 0; oIdx < offsetsM.length; oIdx++) {
-    const [oxM, oyM] = offsetsM[oIdx];
-    const anchor: LatLng = {
-      lat: start.lat + oyM / mPerDegLat,
-      lng: start.lng + oxM / mPerDegLng,
-    };
-    if (isInAirportBoundary && isInAirportBoundary([anchor.lat, anchor.lng])) continue;
-    const offsetM = Math.hypot(oxM, oyM);
-
-    for (let mIdx = 0; mIdx < scaleMultipliers.length; mIdx++) {
-      const mult = scaleMultipliers[mIdx];
-      const scaleKm = Math.max(0.07, initialScaleKm * mult);
-      for (let aIdx = 0; aIdx < angleCandidates.length; aIdx++) {
-        const angleDeg = angleCandidates[aIdx];
-        const built = buildGridAlignedWaypoints(clean, anchor, scaleKm, angleDeg);
-        const rawScore =
-          segments.length > 0
-            ? scoreLocalLayoutFit(built.waypoints, segments, offsetM)
-            : offsetM === 0
-            ? 0.5
-            : 0.35;
-        // Encourage fresh placement/angle on regenerations and distinct activity starts
-        const varietyBonus =
-          variantIndex > 0 || activityOffsetShift > 0
-            ? (oIdx === 0 ? 0.14 : 0) + (aIdx === 0 ? 0.04 : 0)
-            : 0;
-
-        placements.push({
-          anchor,
-          scaleKm,
-          angleDeg,
-          waypoints: built.waypoints,
-          letterHeightM: built.letterHeightM,
-          localScore: rawScore + varietyBonus,
-          offsetM,
-        });
+  /**
+   * Local search (no routing): offsets, sizes and letter widths, each bent onto the streets and
+   * scored on how much of it runs along streets, how close its length is to `wantPenM`, and how
+   * near the pin it starts.
+   */
+  const searchPlacements = (wantPenM: number, around: [number, number], angles: number[], span: number, hBase: number): ArtPlacement[] => {
+    const found: ArtPlacement[] = [];
+    const step = Math.max(25, Math.min(60, hBase / 7));
+    for (const angleDeg of angles) {
+      const a = (angleDeg * Math.PI) / 180;
+      const ex: [number, number] = [Math.cos(a), Math.sin(a)];
+      const ey: [number, number] = [-Math.sin(a), Math.cos(a)];
+      for (const hMul of [0.75, 0.85, 0.95, 1.05, 1.15, 1.3]) {
+        for (const widthMul of [0.8, 1, 1.25]) {
+          const h = (hBase * hMul) / Math.sqrt(widthMul * 0.5 + 0.5);
+          for (let i = -span; i <= span; i++) {
+            for (let k = -span; k <= span; k++) {
+              const shift: [number, number] = [
+                around[0] + (i * ex[0] + k * ey[0]) * step,
+                around[1] + (i * ex[1] + k * ey[1]) * step,
+              ];
+              const { xy, moved } = layout(h, widthMul, angleDeg, shift);
+              const fit = hasStreets ? strokeFit(grid, xy) : 0.5;
+              const lenErr = Math.abs(polyLenM(xy) - wantPenM) / wantPenM;
+              const score =
+                fit -
+                Math.max(0, lenErr - distTolerance * 0.5) * 2.5 -
+                Math.hypot(shift[0], shift[1]) / 2500 -
+                Math.min(0.2, moved / (h * 4));
+              found.push({ xy, heightM: h, widthMul, angleDeg, shift, fit: score });
+            }
+          }
+        }
       }
     }
-  }
+    return found.sort((x, y) => y.fit - x.fit);
+  };
 
-  // Keep diverse top 3 candidates for routing
-  placements.sort((a, b) => b.localScore - a.localScore);
-  const topCandidates: LocalPlacement[] = [];
-  for (const p of placements) {
-    const isDuplicate = topCandidates.some(
-      (chosen) =>
-        Math.abs(chosen.scaleKm - p.scaleKm) < 0.04 &&
-        Math.abs(chosen.angleDeg - p.angleDeg) < 6 &&
-        haversineMeters([chosen.anchor.lat, chosen.anchor.lng], [p.anchor.lat, p.anchor.lng]) < 150
-    );
-    if (!isDuplicate) {
-      topCandidates.push(p);
-      if (topCandidates.length >= 3) break;
+  // Diverse top placements; Regenerate picks the next one
+  const pickDiverse = (list: ArtPlacement[], n: number) => {
+    const out: ArtPlacement[] = [];
+    for (const p of list) {
+      if (out.every((q) => Math.hypot(q.shift[0] - p.shift[0], q.shift[1] - p.shift[1]) > 120 || Math.abs(q.widthMul - p.widthMul) > 0.1)) {
+        out.push(p);
+      }
+      if (out.length >= n) break;
     }
-  }
+    return out;
+  };
 
-  if (topCandidates.length === 0) {
-    const fallbackBuilt = buildGridAlignedWaypoints(clean, start, initialScaleKm, gridAngleDeg);
-    topCandidates.push({
-      anchor: start,
-      scaleKm: initialScaleKm,
-      angleDeg: gridAngleDeg,
-      waypoints: fallbackBuilt.waypoints,
-      letterHeightM: fallbackBuilt.letterHeightM,
-      localScore: 0.5,
-      offsetM: 0,
-    });
-  }
+  budget.onStatus?.('Fitting the letters onto the streets…');
+  const angles = hasStreets ? [gridAngle] : [0];
+  // Routed art runs a few % longer than the pen path (corners, street snapping)
+  let routeFactor = 1.06;
+  const top = pickDiverse(searchPlacements((targetDistanceKm * 1000) / routeFactor, [0, 0], angles, 4, heightM), 4);
+  const rotateBy = top.length > 0 ? variantIndex % top.length : 0;
+  const ordered = [...top.slice(rotateBy), ...top.slice(0, rotateBy)];
 
-  interface EvaluatedArtCandidate {
-    placement: LocalPlacement;
+  /** Waypoints that pin the router to the strokes: dense samples snapped onto parallel streets. */
+  const waypointsFor = (pl: ArtPlacement): [number, number][] => {
+    const L = polyLenM(pl.xy);
+    let step = Math.max(45, L / 90);
+    let wps: [number, number][] = [];
+    for (let tries = 0; tries < 4; tries++) {
+      wps = [];
+      for (const p of sampleXY(pl.xy, step)) {
+        const snap = hasStreets
+          ? grid.nearest(p.x, p.y, 30, p.dir) ?? (p.vertex ? grid.nearest(p.x, p.y, 40) : null)
+          : null;
+        if (!snap && hasStreets && !p.vertex) continue; // nothing along this stroke here: let the router bridge it
+        const q: [number, number] = snap ? [snap.px, snap.py] : [p.x, p.y];
+        const last = wps[wps.length - 1];
+        if (last) {
+          const lq = toXY(frame, last);
+          if (Math.hypot(lq[0] - q[0], lq[1] - q[1]) < 12) continue;
+        }
+        wps.push(toLL(frame, q));
+      }
+      if (wps.length <= 98) break;
+      step *= 1.3;
+    }
+    return wps;
+  };
+
+  interface Evaluated {
+    pl: ArtPlacement;
     routed: GpsArtRouteCandidateResult;
-    frechetM: number;
-    fitScore: number;
-    distErrorRatio: number;
-    passesSafety: boolean;
+    fidelity: number;
+    distErr: number;
+    safe: boolean;
   }
-
-  const evaluated: EvaluatedArtCandidate[] = [];
-
-  for (let i = 0; i < topCandidates.length; i++) {
-    if (budget.used >= budget.maxCalls) break;
-    const cand = topCandidates[i];
-    budget.onStatus?.(`Routing GPS Art ${i + 1} of ${topCandidates.length}…`);
-
-    const routed = await routeWaypointsFn(cand.waypoints);
-    if (!routed || routed.coordinates.length < 4) continue;
-    if (routed.hasProhibitedRamps || routed.hasAirportProximity) continue;
-
-    const frechetM = frechetDistanceMeters(cand.waypoints, routed.coordinates);
-    // Normalize Fréchet error relative to letter height for a genuine 0-100% shape score
-    const denom = Math.max(120, cand.letterHeightM * 0.52);
-    const fitScore = Math.max(5, Math.min(99, Math.round(100 * Math.exp(-frechetM / denom))));
-    const distErrorRatio = Math.abs(routed.distanceKm - targetDistanceKm) / Math.max(0.2, targetDistanceKm);
-    const passesSafety =
-      !routed.hasHighSpeedRoad &&
-      !(activity === 'road_bike' && routed.hasUnpavedTrail);
-
-    evaluated.push({
-      placement: cand,
+  const evaluated: Evaluated[] = [];
+  const evaluate = async (pl: ArtPlacement): Promise<Evaluated | null> => {
+    if (budget.used >= budget.maxCalls) return null;
+    const wps = waypointsFor(pl);
+    if (wps.length < 2) return null;
+    const routed = await routeWaypointsFn(wps);
+    if (!routed || routed.coordinates.length < 4 || routed.hasProhibitedRamps || routed.hasAirportProximity) return null;
+    const fidelity = artShapeFidelity(pl.xy, routed.coordinates.map((c) => toXY(frame, c)), pl.heightM);
+    const ev: Evaluated = {
+      pl,
       routed,
-      frechetM,
-      fitScore,
-      distErrorRatio,
-      passesSafety,
-    });
+      fidelity,
+      distErr: Math.abs(routed.distanceKm - targetDistanceKm) / Math.max(0.2, targetDistanceKm),
+      safe: !routed.hasHighSpeedRoad && !(activity === 'road_bike' && routed.hasUnpavedTrail),
+    };
+    evaluated.push(ev);
+    return ev;
+  };
+  const rank = (e: Evaluated) => e.fidelity - Math.max(0, e.distErr - distTolerance) * 150 - (e.safe ? 0 : 40);
 
-    if (passesSafety && fitScore >= 82 && distErrorRatio <= distTolerance) {
-      break;
-    }
+  for (let i = 0; i < Math.min(2, ordered.length); i++) {
+    budget.onStatus?.(`Routing GPS Art ${i + 1} of ${Math.min(2, ordered.length)}…`);
+    await evaluate(ordered[i]);
   }
-
-  // Pick best safe candidate (or best routed candidate if safety fallback is necessary)
-  const safePool = evaluated.filter((e) => e.passesSafety);
-  const pool = safePool.length > 0 ? safePool : evaluated;
-
-  if (pool.length === 0) {
+  if (evaluated.length === 0) {
     throw new Error(
-      'No valid street-snapped GPS Art route could be found here. Try another distance or move the start pin onto a connected street grid.'
+      'No street-following GPS Art route could be built here. Try another distance, or move the pin onto a connected street grid.'
     );
   }
+  let winner = [...evaluated].sort((a, b) => rank(b) - rank(a))[0];
 
-  pool.sort((a, b) => {
-    const scoreA = a.fitScore - a.distErrorRatio * 60;
-    const scoreB = b.fitScore - b.distErrorRatio * 60;
-    return scoreB - scoreA;
-  });
-
-  let winner = pool[0];
-
-  // C-8 / C-9: up to 3 scale calibration passes until the distance lands inside the window
-  for (let tune = 0; tune < 3; tune++) {
-    if (winner.distErrorRatio <= distTolerance || budget.used >= budget.maxCalls) break;
-    const ratio = targetDistanceKm / Math.max(0.1, winner.routed.distanceKm);
-    const nextScaleKm = Math.max(0.06, winner.placement.scaleKm * Math.pow(ratio, 0.9));
-    const rebuilt = buildGridAlignedWaypoints(
-      clean,
-      winner.placement.anchor,
-      nextScaleKm,
-      winner.placement.angleDeg
-    );
-
+  // Recalibrate until the routed distance lands on the target: learn this area's routed/pen
+  // ratio, then re-fit near the winner for the corrected pen length
+  for (let tune = 0; tune < 3 && winner.distErr > distTolerance && budget.used < budget.maxCalls; tune++) {
     budget.onStatus?.('Calibrating GPS Art distance…');
-    const tunedRouted = await routeWaypointsFn(rebuilt.waypoints);
-    if (!tunedRouted || tunedRouted.coordinates.length < 4) break;
-    if (tunedRouted.hasProhibitedRamps || tunedRouted.hasAirportProximity) break;
-
-    const passesSafety =
-      !tunedRouted.hasHighSpeedRoad &&
-      !(activity === 'road_bike' && tunedRouted.hasUnpavedTrail);
-    if (safePool.length > 0 && !passesSafety) break;
-
-    const frechetM = frechetDistanceMeters(rebuilt.waypoints, tunedRouted.coordinates);
-    const denom = Math.max(120, rebuilt.letterHeightM * 0.52);
-    const fitScore = Math.max(5, Math.min(99, Math.round(100 * Math.exp(-frechetM / denom))));
-    const distErrorRatio =
-      Math.abs(tunedRouted.distanceKm - targetDistanceKm) / Math.max(0.2, targetDistanceKm);
-
-    if (distErrorRatio < winner.distErrorRatio) {
-      winner = {
-        placement: {
-          ...winner.placement,
-          scaleKm: nextScaleKm,
-          waypoints: rebuilt.waypoints,
-          letterHeightM: rebuilt.letterHeightM,
-        },
-        routed: tunedRouted,
-        frechetM,
-        fitScore,
-        distErrorRatio,
-        passesSafety,
-      };
-    } else {
-      break;
-    }
+    routeFactor = Math.max(0.9, Math.min(1.6, (winner.routed.distanceKm * 1000) / Math.max(1, polyLenM(winner.pl.xy))));
+    const wantPenM = (targetDistanceKm * 1000) / routeFactor;
+    const refit = searchPlacements(wantPenM, winner.pl.shift, [winner.pl.angleDeg], 2, winner.pl.heightM * (wantPenM / Math.max(1, polyLenM(winner.pl.xy))));
+    const next = refit.find((p) => Math.abs(polyLenM(p.xy) - wantPenM) / wantPenM <= distTolerance * 0.7) ?? refit[0];
+    if (!next) break;
+    const ev = await evaluate(next);
+    if (!ev) break;
+    if (rank(ev) > rank(winner) || (ev.distErr < winner.distErr && ev.fidelity >= winner.fidelity - 8)) winner = ev;
   }
 
   const startCoord = winner.routed.coordinates[0];
-  const adjustedStart: LatLng = startCoord
-    ? { lat: startCoord[0], lng: startCoord[1] }
-    : winner.placement.anchor;
-
   return {
     coordinates: winner.routed.coordinates,
-    confidenceScore: winner.fitScore,
+    confidenceScore: Math.max(5, Math.min(99, winner.fidelity)),
     safeCrossings: winner.routed.safeCrossings,
-    adjustedStart,
-    safetyFallbackUsed: !winner.passesSafety,
+    adjustedStart: startCoord ? { lat: startCoord[0], lng: startCoord[1] } : start,
+    safetyFallbackUsed: !winner.safe,
     routeNodeIds: winner.routed.routeNodeIds,
     terrainFocus: winner.routed.audit?.terrainFocus,
     surfaceType: winner.routed.audit?.surfaceType,
