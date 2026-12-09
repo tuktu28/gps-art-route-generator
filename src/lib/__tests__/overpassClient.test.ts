@@ -11,9 +11,28 @@ const ok = (body: any) =>
   new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
 describe('Overpass client', () => {
-  it('tries the blocked-in-Firefox mail.ru mirror last', () => {
-    expect(OVERPASS_MIRRORS[0]).toContain('overpass-api.de');
+  it('tries kumi.systems first and the blocked-in-Firefox mail.ru mirror last', () => {
+    expect(OVERPASS_MIRRORS[0]).toContain('overpass.kumi.systems');
+    expect(OVERPASS_MIRRORS.some((m) => m.includes('overpass-api.de'))).toBe(true);
     expect(OVERPASS_MIRRORS[OVERPASS_MIRRORS.length - 1]).toContain('maps.mail.ru');
+  });
+
+  it('remembers the server that answered (kept for the next page load)', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    });
+    // the first server is at capacity (502), the second answers
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url) === OVERPASS_MIRRORS[0] ? new Response('busy', { status: 502 }) : ok({ elements: [] })
+      )
+    );
+    const res = await queryOverpassJson('x', { timeoutMs: 2000, totalBudgetMs: 6000 });
+    expect(res).not.toBeNull();
+    expect(store.get('wayline.lastOverpassMirror')).toBe(OVERPASS_MIRRORS[1]);
   });
 
   it('never sends two map-data requests at once (server allows 2 per visitor)', async () => {
@@ -45,7 +64,7 @@ describe('Overpass client', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) =>
-        String(url).includes('overpass-api.de') && !String(url).includes('lz4')
+        String(url) === OVERPASS_MIRRORS[0]
           ? new Response('busy', { status: 429 })
           : ok({ elements: [{ type: 'node', id: 1 }] })
       )
