@@ -515,8 +515,18 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const speedPerUnit = Math.round((speedKmh[speedKey] / unitKm) * 10) / 10;
 
   const setPace = (min: number, sec: number) => {
+    // 0:00 is allowed while typing (the form then asks for a pace instead of snapping back)
     const total = Math.max(0, min) * 60 + Math.max(0, Math.min(59, sec));
-    if (total > 0) setPaceSecPerKm((prev) => ({ ...prev, [pacedKey]: total / unitKm }));
+    setPaceSecPerKm((prev) => ({ ...prev, [pacedKey]: total / unitKm }));
+  };
+  // What the pace boxes show while being edited: the raw text, so a box can be emptied
+  const [paceDraft, setPaceDraft] = useState<{ min: string; sec: string } | null>(null);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const editPace = (field: 'min' | 'sec', raw: string) => {
+    const text = raw.replace(/[^0-9]/g, '').slice(0, 2);
+    const draft = { min: paceDraft?.min ?? String(paceMin), sec: paceDraft?.sec ?? pad2(paceSec), [field]: text };
+    setPaceDraft(draft);
+    setPace(parseInt(draft.min, 10) || 0, Math.min(59, parseInt(draft.sec, 10) || 0));
   };
   const setSpeed = (v: number) => {
     if (v > 0) setSpeedKmh((prev) => ({ ...prev, [speedKey]: v * unitKm }));
@@ -530,6 +540,8 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       ? null
       : goalTotalMinutes <= 0
       ? 'Enter a time goal.'
+      : !(currentPaceSecPerKm > 0)
+      ? 'Enter a pace.'
       : timeGoalDistanceInUnit < MIN_GOAL_DISTANCE
       ? `That's only ${timeGoalDistanceInUnit} ${unit}. Minimum is ${MIN_GOAL_DISTANCE} ${unit}.`
       : timeGoalDistanceInUnit > MAX_GOAL_DISTANCE
@@ -1113,10 +1125,15 @@ export const RouteForm: React.FC<RouteFormProps> = ({
                         type="number"
                         id="goal-pace-min-input"
                         aria-label="Pace minutes"
-                        min="1"
+                        min="0"
                         max="99"
-                        value={paceMin}
-                        onChange={(e) => setPace(parseInt(e.target.value, 10) || 0, paceSec)}
+                        value={paceDraft ? paceDraft.min : paceMin}
+                        onFocus={(e) => {
+                          setPaceDraft({ min: String(paceMin), sec: pad2(paceSec) });
+                          e.target.select();
+                        }}
+                        onBlur={() => setPaceDraft(null)}
+                        onChange={(e) => editPace('min', e.target.value)}
                         className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
                       />
                       <span className="text-xs font-mono text-stone-400">:</span>
@@ -1126,8 +1143,13 @@ export const RouteForm: React.FC<RouteFormProps> = ({
                         aria-label="Pace seconds"
                         min="0"
                         max="59"
-                        value={String(paceSec).padStart(2, '0')}
-                        onChange={(e) => setPace(paceMin, parseInt(e.target.value, 10) || 0)}
+                        value={paceDraft ? paceDraft.sec : pad2(paceSec)}
+                        onFocus={(e) => {
+                          setPaceDraft({ min: String(paceMin), sec: pad2(paceSec) });
+                          e.target.select();
+                        }}
+                        onBlur={() => setPaceDraft(null)}
+                        onChange={(e) => editPace('sec', e.target.value)}
                         className="w-full text-center py-1.5 px-1 text-sm font-mono font-bold text-[#2D4F3E] dark:text-[#7EB89B] bg-[#F8F5EE] dark:bg-[#121614] border border-[#E5DFD3] dark:border-[#2E3C34] rounded-lg focus:outline-none focus:border-[#2D4F3E] dark:focus:border-[#5C8E76]"
                       />
                       <span className="text-[10px] font-mono text-stone-400 whitespace-nowrap">/{unit}</span>
