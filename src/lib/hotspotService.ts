@@ -1,5 +1,6 @@
 import { ActivityType, LatLng } from '../types/route';
 import { throttledFetch } from './net/throttle';
+import { postpassEnvelope, queryPostpass } from './net/postpass';
 
 /**
  * Local "Hotspots": popular named parks, trails/greenways, nature areas and trailheads
@@ -9,6 +10,7 @@ import { throttledFetch } from './net/throttle';
  *
  * Overpass is no longer used here: the public Overpass servers are overloaded (timeouts / 502s),
  * and hotspot lookups were competing with route generation for them.
+ * When Photon is slow or down, the same parks / trails / trailheads come from Postpass.
  */
 
 export type HotspotKind = 'park' | 'nature' | 'trail_paved' | 'trail_unpaved' | 'trailhead';
@@ -251,9 +253,70 @@ export function photonFeaturesToElements(features: any[]): any[] {
   return out;
 }
 
+/** Each Photon search gets this long; a slow Photon used to leave the chips spinning. */
+export const PHOTON_HOTSPOT_TIMEOUT_MS = 6000;
+
+/** Parks, named trails and trailheads around `center` from Postpass (one request). */
+export function buildPostpassHotspotSql(center: LatLng, radiusKm = HOTSPOT_RADIUS_KM): string {
+  const env = postpassEnvelope(center, radiusKm);
+  const bounds = `ST_XMin(geom) AS minlon, ST_YMin(geom) AS minlat, ST_XMax(geom) AS maxlon, ST_YMax(geom) AS maxlat`;
+  return `SELECT * FROM (
+  (SELECT osm_type, osm_id, 'area' AS kind,
+    jsonb_build_object('name', tags->>'name', 'leisure', tags->>'leisure') AS tags, ${bounds},
+    ST_PointOnSurface(geom) AS geom
+  FROM postpass_polygon
+  WHERE geom && ${env} AND tags->>'leisure' IN ('park','nature_reserve') AND tags ? 'name'
+  ORDER BY ST_Area(geom) DESC LIMIT 150)
+  UNION ALL
+  (SELECT osm_type, osm_id, 'trail' AS kind,
+    jsonb_build_object('name', tags->>'name', 'highway', tags->>'highway', 'surface', tags->>'surface',
+      'mtb:scale', tags->>'mtb:scale', 'mtb', tags->>'mtb') AS tags, ${bounds},
+    ST_PointOnSurface(geom) AS geom
+  FROM postpass_line
+  WHERE geom && ${env} AND tags->>'highway' IN ('cycleway','path','footway','track','bridleway') AND tags ? 'name'
+    AND COALESCE(tags->>'footway','') NOT IN ('sidewalk','crossing')
+  LIMIT 600)
+  UNION ALL
+  (SELECT osm_type, osm_id, 'trailhead' AS kind,
+    jsonb_build_object('name', tags->>'name', 'highway', tags->>'highway') AS tags,
+    ST_X(geom) AS minlon, ST_Y(geom) AS minlat, ST_X(geom) AS maxlon, ST_Y(geom) AS maxlat, geom
+  FROM postpass_point
+  WHERE geom && ${env} AND tags->>'highway' = 'trailhead' AND tags ? 'name'
+  LIMIT 100)
+) AS hotspots`;
+}
+
+/** Postpass hotspot rows (points + bounds) -> the element shape parseHotspotElements understands. */
+export function postpassHotspotsToElements(fc: { features: any[] } | null): any[] {
+  const out: any[] = [];
+  for (const f of fc?.features || []) {
+    const p = f?.properties || {};
+    let tags: Record<string, string> = {};
+    try {
+      tags = typeof p.tags === 'string' ? JSON.parse(p.tags) : p.tags || {};
+    } catch {
+      continue;
+    }
+    // drop null values from jsonb_build_object
+    tags = Object.fromEntries(Object.entries(tags).filter(([, v]) => v !== null && v !== undefined && v !== '')) as Record<string, string>;
+    const id = Number(p.osm_id);
+    const coords = f?.geometry?.coordinates;
+    if (!tags.name || !Number.isFinite(id) || !Array.isArray(coords)) continue;
+    if (p.kind === 'trailhead') {
+      out.push({ type: 'node', id, lat: coords[1], lon: coords[0], tags });
+      continue;
+    }
+    const b = { minlat: Number(p.minlat), minlon: Number(p.minlon), maxlat: Number(p.maxlat), maxlon: Number(p.maxlon) };
+    if (![b.minlat, b.minlon, b.maxlat, b.maxlon].every(Number.isFinite)) continue;
+    out.push({ type: 'way', id, tags, bounds: b });
+  }
+  return out;
+}
+
 /**
  * Fetches hotspot candidates around a location (cached per ~1 km cell).
- * Returns null when the search service can't be reached (caller shows a Retry chip).
+ * Photon first; when a Photon search fails or times out, the rest are skipped and the list
+ * comes from Postpass instead. Returns null when neither can be reached (caller shows Retry).
  */
 export async function fetchHotspotCandidates(
   center: LatLng,
@@ -265,23 +328,46 @@ export async function fetchHotspotCandidates(
 
   const elements: any[] = [];
   let answered = 0;
+  let photonFailed = false;
   for (const search of HOTSPOT_PHOTON_SEARCHES) {
     if (signal?.aborted) return null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), PHOTON_HOTSPOT_TIMEOUT_MS);
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const res = await throttledFetch(buildPhotonHotspotUrl(center, search), { signal }, 1100, 1);
+      const res = await throttledFetch(buildPhotonHotspotUrl(center, search), { signal: ctrl.signal }, 1100, 1);
       if (!res.ok) {
         console.warn(`[Wayline] Hotspot search "${search.q}" failed (Photon HTTP ${res.status})`);
-        continue;
+        photonFailed = true;
+        break;
       }
       const data = await res.json();
       answered++;
       elements.push(...photonFeaturesToElements(data?.features));
     } catch (err) {
       if (signal?.aborted) return null;
-      console.warn(`[Wayline] Hotspot search "${search.q}" failed (Photon):`, err);
+      console.warn(
+        `[Wayline] Hotspot search "${search.q}" failed (Photon ${ctrl.signal.aborted ? 'timed out' : 'unreachable'}); using Postpass instead.`
+      );
+      photonFailed = true;
+      break;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
-  if (answered === 0) return null;
+
+  let postpassAnswered = false;
+  if (photonFailed && !signal?.aborted) {
+    const fc = await queryPostpass(buildPostpassHotspotSql(center), { timeoutMs: 10000, signal });
+    if (fc) {
+      postpassAnswered = true;
+      elements.push(...postpassHotspotsToElements(fc));
+    }
+  }
+  if (signal?.aborted) return null;
+  if (answered === 0 && !postpassAnswered) return null;
   const parsed = parseHotspotElements(elements, center);
   cache.set(cacheKey, parsed);
   return parsed;
