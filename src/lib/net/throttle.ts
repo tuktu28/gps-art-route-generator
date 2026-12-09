@@ -5,14 +5,35 @@
 
 const nextSlot = new Map<string, number>();
 
-// maps.mail.ru is last: Firefox (Enhanced Tracking Protection) and some networks block it, which
-// showed up as "CORS request did not succeed" and wasted the first try of every lookup.
+// kumi.systems first: it answered while overpass-api.de / lz4 / private.coffee were all at
+// capacity (Dec 2026), and a lookup only has time for ~2 servers before its budget runs out, so a
+// server at the end of the list was never reached. maps.mail.ru stays last: Firefox (Enhanced
+// Tracking Protection) and some networks block it ("CORS request did not succeed").
 export const OVERPASS_MIRRORS = [
+  'https://overpass.kumi.systems/api/interpreter',
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
   'https://lz4.overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
+
+// The server that answered last is tried first, also after a page reload (kept in this browser)
+const LAST_MIRROR_KEY = 'wayline.lastOverpassMirror';
+function loadLastMirror(): string | null {
+  try {
+    const v = typeof localStorage !== 'undefined' ? localStorage.getItem(LAST_MIRROR_KEY) : null;
+    return v && OVERPASS_MIRRORS.includes(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+function saveLastMirror(endpoint: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(LAST_MIRROR_KEY, endpoint);
+  } catch {
+    /* private mode / storage blocked: in-memory only */
+  }
+}
 
 export function formatOverpassBbox(
   center: { lat: number; lng: number },
@@ -33,7 +54,7 @@ export function formatOverpassBbox(
 // after a few slow queries, so every trail lookup and tag check then failed instantly.
 const MIRROR_COOLDOWN_MS = 90 * 1000; // HTTP errors / bad responses
 const MIRROR_TIMEOUT_COOLDOWN_MS = 20 * 1000; // client-side timeouts
-let lastWorkingOverpassMirror: string | null = null;
+let lastWorkingOverpassMirror: string | null = loadLastMirror();
 const mirrorCooldownUntil = new Map<string, number>();
 
 export function resetThrottleForTests(): void {
@@ -246,6 +267,7 @@ async function queryOverpassJsonInner(
 
         mirrorCooldownUntil.delete(endpoint);
         lastWorkingOverpassMirror = endpoint;
+        saveLastMirror(endpoint);
         return data;
       } catch {
         clearTimeout(timeoutId);
