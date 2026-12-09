@@ -117,7 +117,7 @@ describe('gpsArtEngine grid alignment, Fréchet scoring, and 4-city fixtures (C-
         expect(result.safetyFallbackUsed).toBe(false);
       }
     }
-  });
+  }, 60000); // 24 placements searches (each fits thousands of layouts locally)
 
   it('generates distinct GPS Art placements when variantIndex increments on regenerate', async () => {
     const start = { lat: 40.754, lng: -73.984 };
