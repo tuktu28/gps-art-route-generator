@@ -70,7 +70,7 @@ export async function queryPostpass(
     return data;
   } catch {
     if (!options.signal?.aborted) {
-      warn(timedOut ? 'timed out (skipping Postpass for 60 s)' : 'blocked or unreachable from this browser');
+      warn(timedOut ? 'timed out (skipping Postpass for 60 s)' : 'no answer (server down or overloaded, or blocked by this browser / network)');
       postpassDownUntil = Date.now() + POSTPASS_OUTAGE_MS;
     }
     return null;

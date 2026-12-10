@@ -5,15 +5,13 @@
 
 const nextSlot = new Map<string, number>();
 
-// kumi.systems first: it answered while overpass-api.de / lz4 / private.coffee were all at
-// capacity (Dec 2026), and a lookup only has time for ~2 servers before its budget runs out, so a
-// server at the end of the list was never reached. maps.mail.ru stays last: Firefox (Enhanced
-// Tracking Protection) and some networks block it ("CORS request did not succeed").
+// Used only for the one exact-tag check on a finished route (update 20). overpass.kumi.systems
+// was renamed private.coffee (same servers), so it is listed once. maps.mail.ru stays last:
+// Firefox (Enhanced Tracking Protection) and some networks block it.
 export const OVERPASS_MIRRORS = [
-  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
   'https://overpass-api.de/api/interpreter',
   'https://lz4.overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
   'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ];
 
@@ -279,7 +277,7 @@ async function queryOverpassJsonInner(
         } else {
           // Network / CORS / blocked by the browser: won't fix itself in seconds
           mirrorCooldownUntil.set(endpoint, Date.now() + 3 * 60 * 1000);
-          warnMirror(endpoint, 'blocked or unreachable from this browser');
+          warnMirror(endpoint, 'no answer — server down or overloaded, or blocked by this browser / network');
         }
       } finally {
         external?.removeEventListener('abort', onExternalAbort);
