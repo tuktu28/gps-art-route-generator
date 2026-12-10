@@ -364,6 +364,16 @@ export default function App() {
                 </div>
               )}
 
+              {currentRoute?.crossingsUnchecked && (
+                <div
+                  title="The free street-data servers (Postpass and Overpass) didn't answer, so road crossings on this route couldn't be checked. Look over busy-road crossings yourself."
+                  className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span className="font-semibold">Crossings Not Checked</span>
+                </div>
+              )}
+
               {currentRoute?.surfaceUnverified && (
                 <div
                   title="The free map-data servers didn't answer, so road surfaces couldn't be checked. Routes with dirt in a road's name are still avoided."
@@ -479,6 +489,15 @@ export default function App() {
                 {/* Road Crossings: every type, colour-matched to the map markers, zeros included */}
                 <div className="flex flex-col">
                   <span className="text-[10px] text-stone-500 uppercase tracking-wider">Safe Crossings</span>
+                  {currentRoute.crossingsUnchecked ? (
+                    <span
+                      id="crossing-breakdown"
+                      title="Street data was down, so crossings couldn't be checked"
+                      className="text-[11px] font-bold text-amber-700 dark:text-amber-300 mt-1"
+                    >
+                      Not checked (map data down)
+                    </span>
+                  ) : (
                   <div id="crossing-breakdown" className="grid grid-cols-[auto_auto] gap-x-3 gap-y-1 mt-1">
                     {crossingBreakdown.map((c) => (
                       <span
@@ -491,6 +510,7 @@ export default function App() {
                       </span>
                     ))}
                   </div>
+                  )}
                 </div>
 
                 {/* Calories / Confidence */}
