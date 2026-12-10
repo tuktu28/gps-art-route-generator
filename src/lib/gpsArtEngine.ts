@@ -869,8 +869,9 @@ WHERE geom && ${env} AND tags->>'highway' IN ('primary','primary_link','secondar
 LIMIT 15000`;
   const fc = await queryPostpass(sql, { timeoutMs: 12000 });
   const fromPostpass = fc ? toSegs(postpassToOverpassElements(fc)) : [];
-  if (fromPostpass.length > 0) return fromPostpass;
-  return fetchUsableStreetSegments(center, radiusMeters, activity, isInAirportBoundary);
+  // No Overpass fallback while planning (update 20): the public servers are at capacity, and
+  // waiting out their timeouts only delays the art. Without street data the art is still routed.
+  return fromPostpass;
 }
 
 /**

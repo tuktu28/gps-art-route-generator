@@ -702,106 +702,40 @@ export async function discoverCorridorAndCrossingContext(
     }
   }
 
-  // Run / Road Bike: greenways & paved paths from Postpass, fetched in parallel with Overpass and
-  // merged (Overpass is often down; then the greenway logic still has data to aim at).
-  const isGreenwayActivity = activity === 'run' || activity === 'road_bike' || activity === 'bike';
-  const postpassGreenways: Promise<CorridorNode[]> =
-    isGreenwayActivity && !cachedCorridors
-      ? queryPostpass(
-          buildPostpassGreenwaySql(center, radiusMeters / 1000, activity === 'run' ? 'run' : 'road_bike'),
-          { timeoutMs: 12000 }
-        ).then((fc) => {
-          if (!fc) return [];
-          try {
-            return parseCorridorElements(postpassToOverpassElements(fc), center, radiusKm, activity, airportZones);
-          } catch {
-            return [];
-          }
-        })
-      : Promise.resolve([]);
-  const mergeCorridors = (a: CorridorNode[], b: CorridorNode[]): CorridorNode[] => {
-    const seen = new Set(a.map((c) => c.wayId));
-    return [...a, ...b.filter((c) => !seen.has(c.wayId))];
-  };
-
-  const bbox = formatOverpassBbox(center, radiusMeters);
-  // Corridors and crossing nodes are output as SEPARATE sets. Overpass prints nodes before ways,
-  // so the old single `out geom 260` was filled by traffic-signal nodes in any city and the
-  // trails/greenways never made it into the response (MTB & hike then fell back to roads).
-  const isTrailActivity = activity === 'hike' || activity === 'mountain_bike';
-  const corridorLimit = isTrailActivity ? 450 : 450;
-  // Hike/MTB: trails within ~1.5 km of the pin are output FIRST (their own set), so a big trail
-  // network elsewhere in the search area can never push the trails next to the pin out of the
-  // result limit.
-  const nearBbox = formatOverpassBbox(center, Math.min(radiusMeters, 1500));
-  const corridorSets = isTrailActivity
-    ? `(
-      ${withClauseBbox(buildCorridorQueryClauses(activity), nearBbox)}
-    )->.near;
-    (
-      ${buildCorridorQueryClauses(activity)}
-    )->.all;
-    (.all; - .near;)->.corr;`
-    : `(
-      ${buildCorridorQueryClauses(activity)}
-    )->.corr;`;
-  const queryBody = `
-    [out:json][timeout:12][bbox:${bbox}];
-    ${corridorSets}
-    (
-      node["highway"="traffic_signals"];
-      node["crossing"="traffic_signals"];
-      node["crossing:signals"="yes"];
-      node["highway"="stop"]["stop"="all"];
-      node["highway"="stop"]["direction"="all"];
-      node["highway"="stop"]["all_way"="yes"];
-    )->.xing;
-    ${isTrailActivity ? '.near out geom 350;' : ''}
-    .corr out geom ${corridorLimit};
-    .xing out ${isTrailActivity ? 300 : 600};
-  `;
-
-  const data = await queryOverpassJson(queryBody, {
-    timeoutMs: 9000,
-    totalBudgetMs: 14000,
-    passes: 2,
-  });
-
-  let fromPostpass = await postpassGreenways;
-  // Overpass AND Postpass both empty → greenway / trail pieces from Photon (search-box service)
-  if (!data && fromPostpass.length === 0 && !cachedCorridors) {
-    fromPostpass = await photonCorridorFallback(center, radiusKm, activity, airportZones);
-  }
-  if (!data) {
-    const merged = cachedCorridors ?? fromPostpass;
-    if (!cachedCorridors && merged.length > 0) corridorCache.set(corridorKey, merged);
-    return {
-      corridors: merged,
-      safeCrossingNodes: cachedCrossings ?? [],
-    };
-  }
-
+  // Run / Road Bike: greenways, paved paths and bike-lane roads from Postpass. Overpass is no
+  // longer asked while planning (update 20): the public servers have been at capacity for months,
+  // and every lookup used to wait out their timeouts. Signals / all-way stops come from the
+  // Postpass street data (area context) that generation loads first.
   let corridors = cachedCorridors ?? [];
   if (!cachedCorridors) {
-    try {
-      corridors = mergeCorridors(
-        parseCorridorElements(data.elements, center, radiusKm, activity, airportZones),
-        fromPostpass
-      );
-      if (corridors.length > 0) {
-        corridorCache.set(corridorKey, corridors);
+    if (!isTrailActivityEarly) {
+      const isGreenwayActivity = activity === 'run' || activity === 'road_bike' || activity === 'bike';
+      if (isGreenwayActivity) {
+        const fc = await queryPostpass(
+          buildPostpassGreenwaySql(center, radiusMeters / 1000, activity === 'run' ? 'run' : 'road_bike'),
+          { timeoutMs: 12000 }
+        );
+        if (fc) {
+          try {
+            corridors = parseCorridorElements(postpassToOverpassElements(fc), center, radiusKm, activity, airportZones);
+          } catch {
+            corridors = [];
+          }
+        }
       }
-    } catch {
-      corridors = fromPostpass;
     }
+    // Postpass empty or down → greenway / trail pieces from Photon (search-box service)
+    if (corridors.length === 0) {
+      corridors = await photonCorridorFallback(center, radiusKm, activity, airportZones);
+    }
+    if (corridors.length > 0) corridorCache.set(corridorKey, corridors);
   }
 
   let safeCrossingNodes = cachedCrossings ?? [];
   if (!cachedCrossings) {
-    safeCrossingNodes = parseSafeCrossingElements(data.elements);
-    safeCrossingCache.set(crossingKey, safeCrossingNodes);
+    safeCrossingNodes = getAreaContextNear(center)?.signals ?? [];
+    if (safeCrossingNodes.length > 0) safeCrossingCache.set(crossingKey, safeCrossingNodes);
   }
-
   return { corridors, safeCrossingNodes };
 }
 
@@ -906,6 +840,26 @@ export async function discoverSafeCrossings(
 }
 
 /**
+ * Planning-time route check from the Postpass street data: freeway / expressway running
+ * (high-speed road). Crossings, busy roads, parking and dirt are measured by the caller from the
+ * same data. Reported as `auditFailed` (no exact tag check), so surfaces count as verified only
+ * where the Postpass dirt index covers the route.
+ */
+function postpassPlanningAudit(coords: [number, number][], withinKm?: number): RouteTagAuditResult {
+  const ctx = getAreaContextFor(coords, withinKm);
+  return {
+    hasProhibitedRamps: false,
+    hasHighSpeedRoad: ctx ? highwayRoadMetres(ctx, coords, withinKm) > 40 : false,
+    hasUnpavedTrail: false,
+    crossings: [],
+    terrainFocus: 'OSM Road Network',
+    surfaceType: ctx ? 'Paved Street Layout' : 'Tag check unavailable',
+    auditedWayCount: 0,
+    auditFailed: true,
+  };
+}
+
+/**
  * Run-only circuit breaker: when the tag check just failed (Overpass down/slow), runs skip it for a
  * short while instead of waiting ~12 s per candidate. Road bike / MTB / hike keep their checks.
  */
@@ -921,7 +875,8 @@ export function resetAuditBreakerForTests(): void {
 async function auditRouteNodesViaOverpass(
   routeNodeIds: number[],
   activity: ActivityType,
-  safeCrossingNodes: SafeCrossingNode[]
+  safeCrossingNodes: SafeCrossingNode[],
+  light: boolean = false
 ): Promise<RouteTagAuditResult> {
   const uniqueIds = Array.from(new Set(routeNodeIds.filter((id) => Number.isFinite(id) && id > 0)));
   if (uniqueIds.length === 0) {
@@ -960,11 +915,11 @@ async function auditRouteNodesViaOverpass(
 
     // Two passes: a failed audit used to be read as "no unpaved roads", so dirt routes passed
     // as safe whenever Overpass was slow (fail-open). Now we retry, then report auditFailed.
-    const data = await queryOverpassJson(queryBody, {
-      timeoutMs: 8000,
-      totalBudgetMs: 12000,
-      passes: 2,
-    });
+    // Light (finished-route confirmation): one pass, ≤ 8 s, skipped outright during an outage
+    const data = await queryOverpassJson(
+      queryBody,
+      light ? { timeoutMs: 6000, totalBudgetMs: 8000, passes: 1 } : { timeoutMs: 8000, totalBudgetMs: 12000, passes: 2 }
+    );
     if (data) {
       const waysById = new Map<number, OsmWayInfo>();
       const waysByNodeId = new Map<number, OsmWayInfo[]>();
@@ -1736,13 +1691,10 @@ export async function fetchRealRoadPath(
         };
       }
 
-      // Real OSM way-tag audit (C-5 + C-1)
+      // Planning checks come from the Postpass street data (update 20). The exact OSM tag check
+      // (Overpass) runs once, on the finished route only, in generateFullRoute.
       let chosen = picked;
-      let audit = await auditRouteNodesViaOverpass(
-        picked.routeNodeIds,
-        activity,
-        safeCrossingNodes
-      );
+      let audit = postpassPlanningAudit(picked.cleanCoords, auditWithinKm);
 
       // Surface verdict: real OSM tags when the check worked (plus name-based evidence);
       // speed-only hints count only when the tag check failed.
@@ -1767,11 +1719,7 @@ export async function fetchRealRoadPath(
         for (const alt of parsedCandidates) {
           if (alt === picked) continue;
           if (alt.hasProhibitedRamps || alt.hasAirportProximity || alt.hasStrongUnpaved) continue;
-          const altAudit = await auditRouteNodesViaOverpass(
-            alt.routeNodeIds,
-            activity,
-            safeCrossingNodes
-          );
+          const altAudit = postpassPlanningAudit(alt.cleanCoords, auditWithinKm);
           const altIndex = indexCheck(alt);
           const altVerifiedClean = altAudit.auditFailed
             ? altIndex !== null && !altIndex.found
@@ -1803,7 +1751,7 @@ export async function fetchRealRoadPath(
       const wantsContext = activity === 'run' || isRoadBikeHere;
       const ctx = wantsContext ? getAreaContextFor(chosen.cleanCoords, auditWithinKm) : null;
       if (ctx) {
-        if (activity === 'run' && audit.auditFailed) {
+        if (audit.auditFailed) {
           crossings = detectCrossingsGeometric(ctx, chosen.cleanCoords, auditWithinKm);
           crossingsVerified = true;
         }
@@ -5277,10 +5225,7 @@ export async function generateFullRoute(params: {
     computedSurfaceType = r.surfaceType;
   } else if (routeType === 'gps_art') {
     const airportZones: AirportZone[] = [];
-    safeCrossingNodes = await discoverSafeCrossings(
-      startLocation,
-      Math.max(2, targetDistanceKm * 0.5)
-    );
+    safeCrossingNodes = getAreaContextNear(startLocation)?.signals ?? [];
 
     const runArt = (v: number, b: RoutingBudget) =>
       runGridGpsArt({
@@ -5445,7 +5390,7 @@ export async function generateFullRoute(params: {
   const [eleData, finalAudit] = await Promise.all([
     fetchRealElevationProfile(rawCoordinates, unit),
     winnerNodeIds.length > 0
-      ? auditRouteNodesViaOverpass(winnerNodeIds, activity, safeCrossingNodes)
+      ? auditRouteNodesViaOverpass(winnerNodeIds, activity, safeCrossingNodes, true)
       : Promise.resolve(null),
   ]);
 
@@ -5477,9 +5422,13 @@ export async function generateFullRoute(params: {
     (!finalAudit || !!finalAudit.auditFailed || finalAudit.auditedWayCount === 0);
 
   // Overpass check failed: show the crossings found on the Postpass street data instead
+  let crossingsChecked = !!finalAudit && !finalAudit.auditFailed && finalAudit.auditedWayCount > 0;
   if (!finalAudit || finalAudit.auditFailed) {
     const ctx = getAreaContextFor(rawCoordinates);
-    if (ctx) safeCrossings = detectCrossingsGeometric(ctx, rawCoordinates);
+    if (ctx) {
+      safeCrossings = detectCrossingsGeometric(ctx, rawCoordinates);
+      crossingsChecked = true;
+    }
   }
 
   if (finalAudit && finalAudit.auditedWayCount > 0) {
@@ -5548,6 +5497,7 @@ export async function generateFullRoute(params: {
     elevationProfile: eleData.profile,
     elevationAvailable: eleData.elevationSource === 'open-meteo',
     surfaceUnverified: surfaceUnverified || undefined,
+    crossingsUnchecked: !crossingsChecked || undefined,
     stats: finalStats,
     safeCrossings,
     technicalWarnings,
