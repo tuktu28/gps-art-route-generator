@@ -59,6 +59,8 @@ export interface GeneratedRoute {
   elevationAvailable?: boolean;
   /** Road bike: road surfaces couldn't be checked (free map-data servers unavailable). */
   surfaceUnverified?: boolean;
+  /** Crossings couldn't be checked (Postpass street data and the Overpass tag check both down). */
+  crossingsUnchecked?: boolean;
   stats: RouteStats;
   safeCrossings?: SafeCrossing[];
   technicalWarnings?: TechnicalSegmentWarning[];
