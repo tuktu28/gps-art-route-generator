@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // Mock the network layer: no live OSRM / Overpass / Open-Meteo calls in tests.
 // ---------------------------------------------------------------------------
 const mocks = vi.hoisted(() => ({
-  fetchHandler: null as null | ((url: string) => Promise<Response>),
+  fetchHandler: null as null | ((url: string, init?: RequestInit) => Promise<Response>),
   overpassHandler: null as null | ((query: string) => any),
   overpassQueries: [] as string[],
 }));
@@ -13,9 +13,9 @@ vi.mock('../net/throttle', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../net/throttle')>();
   return {
     ...actual,
-    throttledFetch: vi.fn(async (url: string) => {
+    throttledFetch: vi.fn(async (url: string, init?: RequestInit) => {
       if (!mocks.fetchHandler) throw new Error('no fetch handler');
-      return mocks.fetchHandler(url);
+      return mocks.fetchHandler(url, init);
     }),
     queryOverpassJson: vi.fn(async (query: string) => {
       mocks.overpassQueries.push(query);
@@ -56,6 +56,8 @@ import {
   resetThrottleForTests,
 } from '../net/throttle';
 import { GeneratedRoute } from '../../types/route';
+import { ensureUnpavedIndex, resetSurfaceIndexForTests } from '../surfaceIndex';
+import { resetPostpassForTests } from '../net/postpass';
 
 const START = { lat: 39.7, lng: -105.0 };
 const M_PER_DEG_LAT = 111132;
@@ -82,9 +84,23 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/** SQL of a Postpass request (the POST body), or '' for other requests. */
+function postpassSql(url: string, init?: RequestInit): string {
+  if (!url.includes('postpass')) return '';
+  return decodeURIComponent(String(init?.body || '').replace(/^data=/, ''));
+}
+const lineFeature = (id: number, coords: [number, number][], tags: Record<string, string>) => ({
+  type: 'Feature',
+  properties: { osm_type: 'W', osm_id: id, tags },
+  geometry: { type: 'LineString', coordinates: coords.map(([lat, lon]) => [lon, lat]) },
+});
+const fc = (features: unknown[]) => jsonResponse({ type: 'FeatureCollection', features });
+
 beforeEach(() => {
   resetThrottleForTests();
   resetRoutingCachesForTests();
+  resetSurfaceIndexForTests();
+  resetPostpassForTests();
   mocks.fetchHandler = null;
   mocks.overpassHandler = null;
   mocks.overpassQueries = [];
@@ -96,38 +112,18 @@ afterEach(() => {
 
 // ---------------------------------------------------------------------------
 describe('Hike/MTB corridor discovery (MTB & hike were preferring roads)', () => {
-  it('outputs corridors and crossing nodes as separate sets so signals cannot crowd out trails', async () => {
-    // 400 traffic signals + one trail. With the old single `out geom 260` the signals filled the cap.
-    const signals = Array.from({ length: 400 }, (_, i) => ({
-      type: 'node',
-      id: 10 + i,
-      lat: START.lat + i * 0.0001,
-      lon: START.lng,
-      tags: { highway: 'traffic_signals' },
-    }));
+  it('plans from Postpass trail data and sends no Overpass request (Overpass is overloaded)', async () => {
     const trailGeom = line(offset(300, 300), offset(1800, 900), 30);
-    const trailWay = {
-      type: 'way',
-      id: 777,
-      tags: { highway: 'path', surface: 'dirt', name: 'Ridge Trail' },
-      geometry: trailGeom.map(([lat, lon]) => ({ lat, lon })),
+    mocks.fetchHandler = async (url, init) => {
+      const sql = postpassSql(url, init);
+      if (sql.includes('trailhead')) {
+        return fc([lineFeature(777, trailGeom, { highway: 'path', surface: 'dirt', name: 'Ridge Trail' })]);
+      }
+      return fc([]);
     };
-    mocks.overpassHandler = () => ({ elements: [...signals, trailWay] });
-
-    const { corridors, safeCrossingNodes } = await discoverCorridorAndCrossingContext(
-      START,
-      2,
-      'hike'
-    );
-
-    const q = mocks.overpassQueries[0];
-    expect(q).toContain('->.corr;');
-    expect(q).toContain('->.xing;');
-    expect(q).toMatch(/\.corr out geom \d+;/);
-    expect(q).not.toContain('nature_reserve');
-    expect(q).toContain('sidewalk|crossing');
+    const { corridors } = await discoverCorridorAndCrossingContext(START, 2, 'hike');
+    expect(mocks.overpassQueries).toHaveLength(0);
     expect(corridors.some((c) => c.wayId === 777 && c.type === 'trail')).toBe(true);
-    expect(safeCrossingNodes.length).toBe(400);
   });
 
   it('never treats sidewalks as hiking corridors', () => {
@@ -320,39 +316,22 @@ describe('Road bike Out & Back avoids dirt (end-to-end with mocked OSRM + Overpa
     const pavedStreet = line(offset(200, 60), offset(2600, 60), 40);
     const nodeCoords = new Map<number, [number, number]>();
 
-    mocks.overpassHandler = (query: string) => {
-      if (query.includes('->.corr')) {
-        return {
-          elements: [
-            {
-              type: 'way',
-              id: 4242,
-              tags: { highway: 'residential', name: 'Paved Ave', surface: 'asphalt' },
-              geometry: pavedStreet.map(([lat, lon]) => ({ lat, lon })),
-            },
-          ],
-        };
+    // Street data from Postpass: "Paved Ave" (bike lane) 60 m north; a dirt path right along the
+    // direct line (y = 0), which the dirt index must catch (no Overpass tag check while planning)
+    const dirtPath = line(offset(150, 0), offset(2700, 0), 40);
+    const postpass = async (sql: string) => {
+      if (sql.includes('AS named')) {
+        return fc([lineFeature(4242, pavedStreet, { highway: 'residential', name: 'Paved Ave', surface: 'asphalt', cycleway: 'lane' })]);
       }
-      // Route audit: ways containing the queried nodes
-      const ids = (query.match(/node\(id:([\d,]+)\)/)?.[1] || '').split(',').map(Number);
-      const dirtIds = ids.filter((id) => id >= DIRT_NODE - 2 && id <= DIRT_NODE + 2);
-      const otherIds = ids.filter((id) => !dirtIds.includes(id));
-      return {
-        elements: [
-          ...ids.map((id) => {
-            const c = nodeCoords.get(id) ?? [START.lat, START.lng];
-            return { type: 'node', id, lat: c[0], lon: c[1] };
-          }),
-          { type: 'way', id: 1, tags: { highway: 'residential', surface: 'asphalt' }, nodes: otherIds },
-          ...(dirtIds.length > 0
-            ? [{ type: 'way', id: 2, tags: { highway: 'path', surface: 'dirt' }, nodes: dirtIds }]
-            : []),
-        ],
-      };
+      if (sql.includes('tracktype')) return fc([lineFeature(4343, dirtPath, { highway: 'path', surface: 'dirt' })]);
+      return fc([]);
     };
+    mocks.fetchHandler = async (url, init) => postpass(postpassSql(url, init));
+    await ensureUnpavedIndex(START, 5);
 
     const requested: string[] = [];
-    mocks.fetchHandler = async (url: string) => {
+    mocks.fetchHandler = async (url: string, init?: RequestInit) => {
+      if (url.includes('postpass')) return postpass(postpassSql(url, init));
       requested.push(url);
       const coordPart = url.split('/driving/')[1].split('?')[0];
       const wps = coordPart.split(';').map((p) => {
@@ -552,24 +531,19 @@ describe('Hike loop end-to-end when the Overpass tag check is down', () => {
   it('still picks the trail loop (geometry-based trail share) over street loops', async () => {
     const net = foothillsScenario('trail');
     const trailSegs = buildTrailSegments(net, 'hike').filter((sg) => sg.weight >= 0.3);
-    mocks.overpassHandler = (query: string) => {
-      if (query.includes('->.corr')) {
-        return {
-          elements: net.map((c) => ({
-            type: 'way',
-            id: c.wayId,
-            tags: {
-              highway: 'path',
-              ...(c.surface ? { surface: c.surface } : {}),
-              ...(c.name ? { name: c.name } : {}),
-            },
-            geometry: c.geometry.map(([lat, lon]) => ({ lat, lon })),
-          })),
-        };
-      }
-      return null; // tag audit unavailable
-    };
-    mocks.fetchHandler = async (url: string) => {
+    // Trails come from Postpass; the Overpass tag check is down
+    const trailFc = () =>
+      fc(
+        net.map((c) =>
+          lineFeature(c.wayId, c.geometry!, {
+            highway: 'path',
+            ...(c.surface ? { surface: c.surface } : {}),
+            ...(c.name ? { name: c.name } : {}),
+          })
+        )
+      );
+    mocks.fetchHandler = async (url: string, init?: RequestInit) => {
+      if (url.includes('postpass')) return postpassSql(url, init).includes('trailhead') ? trailFc() : fc([]);
       const coordPart = url.split('/driving/')[1].split('?')[0];
       const wps = coordPart.split(';').map((p) => {
         const [lng, lat] = p.split(',').map(Number);

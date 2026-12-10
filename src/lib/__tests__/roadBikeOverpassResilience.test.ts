@@ -11,6 +11,8 @@ vi.mock('../net/throttle', async (orig) => {
 
 import { calculateTotalDistanceKm } from '../routingEngine';
 import { createRoutingBudget } from '../net/throttle';
+import { ensureUnpavedIndex, resetSurfaceIndexForTests } from '../surfaceIndex';
+import { resetPostpassForTests } from '../net/postpass';
 import { fetchRealRoadPath, generateRoadLoopRoute, resetAuditBreakerForTests } from '../routingEngine';
 
 // Astoria-style route: streets at ~4 m/s, short unnamed sidewalk connectors and a bridge
@@ -78,6 +80,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
   mocks.overpass = null;
   resetAuditBreakerForTests();
+  resetSurfaceIndexForTests();
+  resetPostpassForTests();
 });
 
 describe('Road bike when the map-data (Overpass) servers are down', () => {
@@ -99,7 +103,7 @@ describe('Road bike when the map-data (Overpass) servers are down', () => {
     expect(res!.hasUnpavedTrail).toBe(true);
   });
 
-  it('ranks a long unnamed crawl down as "possible dirt" only while the tag check is down (no reject)', async () => {
+  it('ranks a long unnamed crawl down as "possible dirt" only while surfaces are unchecked (no reject)', async () => {
     const body = osrmResponse([
       { name: '31st Street', distance: 900, speed: 4.0 },
       { name: '', distance: 400, speed: 1.7 },
@@ -109,23 +113,21 @@ describe('Road bike when the map-data (Overpass) servers are down', () => {
     expect(down!.hasUnpavedTrail).toBe(false);
     expect(down!.suspectUnpaved).toBe(true);
 
-    // Tag check works and says every way is asphalt: trust the tags, not the speed guess
-    resetAuditBreakerForTests();
-    mocks.overpass = (q: string) => {
-      if (!q.includes('node(id:')) return null;
-      const ids = q.match(/node\(id:([^)]*)\)/)![1].split(',').map(Number);
-      return {
-        elements: [
-          ...ids.map((id, i) => ({ type: 'node', id, lat: pt(i * 20, 0)[0], lon: pt(i * 20, 0)[1] })),
-          { type: 'way', id: 900, tags: { highway: 'footway', surface: 'asphalt' }, nodes: ids },
-        ],
-      };
-    };
-    stubOsrm(body);
-    const up = await fetchRealRoadPath([pt(0, 0), pt(1300, 0)], 'road_bike', {});
-    expect(up!.audit?.auditFailed).toBeFalsy();
-    expect(up!.hasUnpavedTrail).toBe(false);
-    expect(up!.suspectUnpaved).toBe(false);
+    // Postpass dirt index loaded for the area and it has no dirt here: surfaces count as checked,
+    // so the slow stretch is not "possible dirt" (planning never waits on Overpass any more)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) =>
+        String(input).includes('postpass')
+          ? new Response(JSON.stringify({ type: 'FeatureCollection', features: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+          : new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      )
+    );
+    await ensureUnpavedIndex(O, 3);
+    const checked = await fetchRealRoadPath([pt(0, 0), pt(1300, 0)], 'road_bike', {});
+    expect(checked!.surfaceVerified).toBe(true);
+    expect(checked!.hasUnpavedTrail).toBe(false);
+    expect(checked!.suspectUnpaved).toBe(false);
   });
 });
 

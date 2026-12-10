@@ -11,8 +11,9 @@ const ok = (body: any) =>
   new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
 
 describe('Overpass client', () => {
-  it('tries kumi.systems first and the blocked-in-Firefox mail.ru mirror last', () => {
-    expect(OVERPASS_MIRRORS[0]).toContain('overpass.kumi.systems');
+  it('lists private.coffee once (kumi.systems is the same service) and mail.ru last', () => {
+    expect(OVERPASS_MIRRORS[0]).toContain('overpass.private.coffee');
+    expect(OVERPASS_MIRRORS.some((m) => m.includes('kumi.systems'))).toBe(false);
     expect(OVERPASS_MIRRORS.some((m) => m.includes('overpass-api.de'))).toBe(true);
     expect(OVERPASS_MIRRORS[OVERPASS_MIRRORS.length - 1]).toContain('maps.mail.ru');
   });

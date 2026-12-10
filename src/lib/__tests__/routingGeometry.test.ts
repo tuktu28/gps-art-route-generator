@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ensureAreaContext, resetAreaContextForTests } from '../areaContext';
 import {
   getOrderedOverpassMirrors,
   OVERPASS_MIRRORS,
@@ -24,6 +25,7 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
   afterEach(() => {
     vi.unstubAllGlobals();
     resetThrottleForTests();
+    resetAreaContextForTests();
   });
 
   it('removes dead-end cul-de-sac spurs returning within 8m while preserving main road corners', () => {
@@ -133,46 +135,39 @@ describe('routing geometry cleanup and distance enforcement (R1, R9, C-8)', () =
     expect(fetchMock.mock.calls.length).toBeGreaterThan(callsAfterFirstFailure);
   });
 
-  it('fetches corridors and safe crossings together in one Overpass request', async () => {
+  it('plans from Postpass only: greenways from Postpass, signals from the Postpass street data, no Overpass', async () => {
     resetThrottleForTests();
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          elements: [
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const sql = decodeURIComponent(String(init?.body || '').replace(/^data=/, ''));
+      const feats = sql.includes("'busy' AS kind")
+        ? [
             {
-              type: 'way',
-              id: 501,
-              tags: { highway: 'cycleway', name: 'River Greenway', surface: 'asphalt' },
-              geometry: [
-                { lat: 40.002, lon: -105.002 },
-                { lat: 40.005, lon: -105.002 },
-              ],
+              type: 'Feature',
+              properties: { kind: 'signal', osm_type: 'N', osm_id: 901, tags: { highway: 'traffic_signals', name: 'Main St Signal' } },
+              geometry: { type: 'Point', coordinates: [-105.001, 40.003] },
             },
+          ]
+        : sql.includes('AS named')
+        ? [
             {
-              type: 'node',
-              id: 901,
-              lat: 40.003,
-              lon: -105.001,
-              tags: { highway: 'traffic_signals', name: 'Main St Signal' },
+              type: 'Feature',
+              properties: { osm_type: 'W', osm_id: 501, tags: { highway: 'cycleway', name: 'River Greenway', surface: 'asphalt' } },
+              geometry: { type: 'LineString', coordinates: [[-105.002, 40.002], [-105.002, 40.005]] },
             },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      )
-    );
+          ]
+        : [];
+      return new Response(JSON.stringify({ type: 'FeatureCollection', features: feats }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
-    const ctx = await discoverCorridorAndCrossingContext(
-      { lat: 40.0, lng: -105.0 },
-      2,
-      'run',
-      []
-    );
-    // ONE Overpass request (corridors + crossings together) and, for runs, ONE Postpass
-    // greenway request in parallel
+    await ensureAreaContext({ lat: 40.0, lng: -105.0 }, 2); // generation loads this first
+    const ctx = await discoverCorridorAndCrossingContext({ lat: 40.0, lng: -105.0 }, 2, 'run', []);
     const urls = fetchMock.mock.calls.map((c: any[]) => String(c[0]));
-    expect(urls.filter((u) => u.includes('interpreter') && !u.includes('postpass'))).toHaveLength(1);
-    expect(urls.filter((u) => u.includes('postpass.geofabrik.de'))).toHaveLength(1);
+    expect(urls.filter((u) => !u.includes('postpass.geofabrik.de'))).toHaveLength(0); // no Overpass
     expect(ctx.corridors).toHaveLength(1);
     expect(ctx.corridors[0].type).toBe('greenway');
     expect(ctx.safeCrossingNodes).toHaveLength(1);
