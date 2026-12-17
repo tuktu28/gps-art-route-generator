@@ -119,6 +119,22 @@ export function postpassToOverpassElements(fc: { features: any[] } | null): any[
       out.push({ type: 'node', id, lat: g.coordinates[1], lon: g.coordinates[0], tags, kind: p.kind });
       continue;
     }
+    // Areas (industrial land, quarries, construction sites): outer rings only
+    if (g.type === 'Polygon' || g.type === 'MultiPolygon') {
+      const polys: number[][][][] = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+      polys.forEach((poly, k) => {
+        const ring = poly?.[0];
+        if (!Array.isArray(ring) || ring.length < 4) return;
+        out.push({
+          type: 'area',
+          id: k === 0 ? id : -(id * 100 + k),
+          tags,
+          kind: p.kind,
+          geometry: ring.map(([lon, lat]) => ({ lat, lon })),
+        });
+      });
+      continue;
+    }
     const parts: number[][][] =
       g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
     parts.forEach((line, k) => {

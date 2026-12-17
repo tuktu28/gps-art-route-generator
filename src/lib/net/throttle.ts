@@ -293,13 +293,23 @@ export interface RoutingBudget {
   used: number;
   maxCalls: number;
   onStatus?: (message: string) => void;
+  /** Wall-clock limit (ms since epoch): past it, no more routing requests are made. */
+  deadline?: number;
 }
 
 export function createRoutingBudget(
   maxCalls: number = 20,
-  onStatus?: (message: string) => void
+  onStatus?: (message: string) => void,
+  deadline?: number
 ): RoutingBudget {
-  return { used: 0, maxCalls, onStatus };
+  return { used: 0, maxCalls, onStatus, deadline };
+}
+
+/** True when the budget has no calls (or no time) left; marks it used up once time runs out. */
+export function budgetSpent(budget?: RoutingBudget | null): boolean {
+  if (!budget) return false;
+  if (budget.deadline && Date.now() > budget.deadline) budget.used = Math.max(budget.used, budget.maxCalls);
+  return budget.used >= budget.maxCalls;
 }
 
 export async function throttledFetch(
