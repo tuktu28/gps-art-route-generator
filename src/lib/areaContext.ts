@@ -5,6 +5,7 @@ import {
   buildUnpavedIndex as buildLineIndex,
   findUnpavedAlongRoute as alongRoute,
   LineIndex,
+  segDistance,
   segmentsNear,
   toXY,
 } from './surfaceIndex';
@@ -27,6 +28,8 @@ export interface AreaContext {
   busyNoBikeLane: LineIndex;
   /** Highways, ramps, trunk / primary roads and 4+ lane roads (runs never run along these). */
   major: LineIndex;
+  /** Industrial land, quarries, construction sites, landfills: polygons + their edges. */
+  industrial: { polys: { bbox: [number, number, number, number]; ring: Pt[] }[]; edges: LineIndex };
   /** Freeways, expressways and their ramps only. */
   highway: LineIndex;
   /** Marked crosswalks without signals (shown blue; still unprotected for runs). */
@@ -55,6 +58,10 @@ export function buildAreaContextSql(center: { lat: number; lng: number }, radius
   UNION ALL
   SELECT 'signal' AS kind, osm_type, osm_id, jsonb_build_object('highway',tags->>'highway','crossing',tags->>'crossing','crossing:signals',tags->>'crossing:signals','traffic_signals',tags->>'traffic_signals','flashing_lights',tags->>'flashing_lights','stop',tags->>'stop','name',tags->>'name') AS tags, geom FROM postpass_point
   WHERE geom && ${env} AND (tags->>'highway' IN ('traffic_signals','stop') OR tags->>'crossing' IN ('traffic_signals','marked','zebra','uncontrolled') OR tags->>'crossing:signals' = 'yes')
+  UNION ALL
+  SELECT 'industrial' AS kind, osm_type, osm_id, jsonb_build_object('landuse',tags->>'landuse','man_made',tags->>'man_made','name',tags->>'name') AS tags,
+    ST_SimplifyPreserveTopology(geom, 0.00008) AS geom FROM postpass_polygon
+  WHERE geom && ${env} AND (tags->>'landuse' IN ('industrial','quarry','construction','landfill','brownfield','depot') OR tags->>'man_made' = 'works')
 ) AS c
 LIMIT ${limit}`;
 }
@@ -79,8 +86,13 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
   const grade: any[] = [];
   const signals: SafeCrossingNode[] = [];
   const marked: { lat: number; lng: number; name?: string }[] = [];
+  const industrialAreas: any[] = [];
   for (const raw of elements) {
     const el = { ...raw, tags: clean(raw.tags) };
+    if (el.kind === 'industrial' && el.type === 'area' && Array.isArray(el.geometry) && el.geometry.length >= 4) {
+      industrialAreas.push(el);
+      continue;
+    }
     if (el.kind === 'busy' && (isBusyRoadForCrossing(el.tags) || isMajorRoadForRunning(el.tags))) busy.push(el);
     else if (el.kind === 'service') service.push(el);
     else if (el.kind === 'grade') grade.push(el);
@@ -102,7 +114,63 @@ export function buildAreaContext(elements: any[], bbox: [number, number, number,
     service: buildLineIndex(service, bbox),
     grade: buildLineIndex(grade, bbox),
     signals,
+    industrial: {
+      polys: industrialAreas.map((el) => {
+        const ring: Pt[] = el.geometry.map((g: any) => [g.lat, g.lon] as Pt);
+        const lats = ring.map((p) => p[0]);
+        const lngs = ring.map((p) => p[1]);
+        return { ring, bbox: [Math.min(...lats), Math.min(...lngs), Math.max(...lats), Math.max(...lngs)] as [number, number, number, number] };
+      }),
+      edges: buildLineIndex(industrialAreas.map((el) => ({ ...el, type: 'way' })), bbox),
+    },
   };
+}
+
+function insideRing(p: Pt, ring: Pt[]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [yi, xi] = ring[i];
+    const [yj, xj] = ring[j];
+    if (yi > p[0] !== yj > p[0] && p[1] < ((xj - xi) * (p[0] - yi)) / (yj - yi || 1e-12) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Share (0–1) of the route inside, or within 30 m of, industrial land / quarries / construction
+ * sites / landfills (a road between two gravel yards counts, though the road itself isn't inside).
+ */
+export function industrialShare(ctx: AreaContext, coords: Pt[], withinKm?: number): number {
+  if (!ctx.industrial || ctx.industrial.polys.length === 0 || coords.length < 2) return 0;
+  let total = 0;
+  let hit = 0;
+  const limitM = withinKm && withinKm > 0 ? withinKm * 1000 : Infinity;
+  for (let i = 1; i < coords.length && total < limitM; i++) {
+    const a = coords[i - 1];
+    const b = coords[i];
+    const len = distM(a, b);
+    if (len <= 0) continue;
+    const n = Math.max(1, Math.ceil(len / 25));
+    for (let k = 0; k < n; k++) {
+      const t = (k + 0.5) / n;
+      const p: Pt = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+      const piece = len / n;
+      total += piece;
+      let near = ctx.industrial.polys.some(
+        (pg) => p[0] >= pg.bbox[0] && p[0] <= pg.bbox[2] && p[1] >= pg.bbox[1] && p[1] <= pg.bbox[3] && insideRing(p, pg.ring)
+      );
+      if (!near) {
+        for (const sg of segmentsNear(ctx.industrial.edges, p, p)) {
+          if (segDistance(p, sg).d <= 30) {
+            near = true;
+            break;
+          }
+        }
+      }
+      if (near) hit += piece;
+    }
+  }
+  return total > 0 ? hit / total : 0;
 }
 
 const distM = (a: Pt, b: Pt) => {

@@ -24,12 +24,14 @@ import {
   getAreaContextFor,
   getAreaContextNear,
   highwayRoadMetres,
+  industrialShare,
   majorRoadMetres,
   parkingLotMetres,
 } from './areaContext';
 import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
 import {
+  budgetSpent,
   createRoutingBudget,
   formatOverpassBbox,
   queryOverpassJson,
@@ -136,6 +138,17 @@ const safeCrossingCache = new Map<string, SafeCrossingNode[]>();
 const generationVariantMap = new Map<string, number>();
 /** Last route shown per (activity, type, start, distance) — so "Generate" never repeats it. */
 const lastRouteByKey = new Map<string, [number, number][]>();
+/** Loop / Out & Back generation time limits. */
+const GENERATION_TIME_LIMIT_MS = 45000;
+const COMPOSED_TIME_LIMIT_MS = 25000;
+const RETRY_CUTOFF_MS = 28000;
+/** The last few routes shown per request, so Regenerate doesn't flip between the same two. */
+const recentRoutesByKey = new Map<string, [number, number][][]>();
+const rememberRoute = (key: string, coords: [number, number][]) => {
+  lastRouteByKey.set(key, coords);
+  const list = [coords, ...(recentRoutesByKey.get(key) ?? [])].slice(0, 4);
+  recentRoutesByKey.set(key, list);
+};
 
 /** Evenly spaced points along a line (by distance). */
 function resampleLine(coords: [number, number][], n: number): [number, number][] {
@@ -170,6 +183,7 @@ export function isSameRoute(a: [number, number][], b: [number, number][]): boole
 export function resetGenerationVariantsForTests(): void {
   generationVariantMap.clear();
   lastRouteByKey.clear();
+  recentRoutesByKey.clear();
 }
 
 /** Tests reuse made-up OSM node ids; real ids never collide, so this only matters in tests. */
@@ -179,6 +193,7 @@ export function resetRoutingCachesForTests(): void {
   safeCrossingCache.clear();
   photonCorridorCache.clear();
   lastRouteByKey.clear();
+  recentRoutesByKey.clear();
 }
 
 const wayAuditCache = new Map<
@@ -1354,6 +1369,8 @@ export interface RealRoadPathResult {
   softUnpavedM?: number;
   /** Run: share of the checked part along trunk / primary or 4+ lane roads (0–1). */
   majorRoadShare?: number;
+  /** Share of the checked part through / beside industrial land, quarries, construction sites. */
+  industrialShare?: number;
   /** Run: metres along freeways / expressways / their ramps (checked part). */
   highwayM?: number;
   routeNodeIds?: number[];
@@ -1643,7 +1660,7 @@ export async function fetchRealRoadPath(
   );
 
   for (const url of endpoints) {
-    if (budget && budget.used >= budget.maxCalls) {
+    if (budgetSpent(budget)) {
       break;
     }
 
@@ -1746,6 +1763,7 @@ export async function fetchRealRoadPath(
       let crossingsVerified = !audit.auditFailed;
       let parkingM: number | undefined;
       let majorRoadShare: number | undefined;
+      let industrialShareV: number | undefined;
       let highwayM: number | undefined;
       let busyRoadShare: number | undefined;
       const wantsContext = activity === 'run' || isRoadBikeHere;
@@ -1756,6 +1774,7 @@ export async function fetchRealRoadPath(
           crossingsVerified = true;
         }
         const checkedKm = auditWithinKm && auditWithinKm > 0 ? Math.min(auditWithinKm, chosen.distKm) : chosen.distKm;
+        industrialShareV = industrialShare(ctx, chosen.cleanCoords, auditWithinKm);
         if (activity === 'run') {
           parkingM = parkingLotMetres(ctx, chosen.cleanCoords, auditWithinKm);
           majorRoadShare = Math.min(1, majorRoadMetres(ctx, chosen.cleanCoords, auditWithinKm) / Math.max(1, checkedKm * 1000));
@@ -1776,6 +1795,7 @@ export async function fetchRealRoadPath(
         busyRoadShare,
         softUnpavedM,
         majorRoadShare,
+        industrialShare: industrialShareV,
         highwayM,
         hasProhibitedRamps: chosen.hasProhibitedRamps || audit.hasProhibitedRamps,
         hasAirportProximity: chosen.hasAirportProximity,
@@ -1825,6 +1845,10 @@ export async function snapPointToNearestRoad(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 3500);
   try {
+    if (budgetSpent(budget)) {
+      clearTimeout(timeoutId);
+      return null;
+    }
     if (budget) budget.used += 1;
     const res = await throttledFetch(url, { signal: controller.signal }, 1100, 1);
     clearTimeout(timeoutId);
@@ -2656,6 +2680,8 @@ export interface RouteCandidate {
   softUnpavedM: number;
   /** Run: share of the route along trunk / primary or 4+ lane roads (0–1). */
   majorRoadShare: number;
+  /** Share of the route through / beside industrial land, quarries, construction sites. */
+  industrialShare?: number;
   /** Run: metres along freeways / expressways / their ramps. */
   highwayM: number;
   /** Waypoints this candidate was routed through (used to re-route via protected crossings). */
@@ -2718,6 +2744,7 @@ export function buildRouteCandidate(
     busyRoadShare: res.busyRoadShare ?? 0,
     softUnpavedM: res.softUnpavedM ?? 0,
     majorRoadShare: res.majorRoadShare ?? 0,
+    industrialShare: res.industrialShare ?? 0,
     highwayM: res.highwayM ?? 0,
     greenShare: greenSegments && greenSegments.length > 0 ? estimateTrailShareFromSegments(coords, greenSegments) : 0,
     unprotectedCrossings: unprotected.length,
@@ -2766,7 +2793,9 @@ export function scoreRouteCandidate(
   const diffRatio = c.diffKm / Math.max(0.1, targetDistanceKm);
   if (isTrailActivityType(activity)) {
     // Hike/MTB: trail use matters most; distance still counts so routes stay near the target
-    return diffRatio * 1.5 + (diffRatio > toleranceMargin ? 0.25 : 0) + (1 - c.trailShare) * 0.8;
+    return (
+      diffRatio * 1.5 + (diffRatio > toleranceMargin ? 0.25 : 0) + (1 - c.trailShare) * 0.8 + (c.industrialShare ?? 0) * 0.8
+    );
   }
   let score = diffRatio + (diffRatio > toleranceMargin ? 0.5 : 0);
   if (isRoadCyclingActivity(activity) && c.audit?.auditFailed) score += 0.05; // prefer verified-paved
@@ -2780,10 +2809,12 @@ export function scoreRouteCandidate(
     score += c.majorRoadShare * 0.8; // 4+ lane arterials (on top of the busy-road share)
     score += (c.highwayM / 1000) * 4; // freeways / expressways / ramps: effectively never
     score += (1 - c.greenShare) * 0.9; // greenbelts first (stronger than road bike: runners always prefer them)
+    score += (c.industrialShare ?? 0) * 1.2; // gravel yards, quarries, construction sites
   } else if (isRoadCyclingActivity(activity)) {
     score += c.busyRoadShare * 0.9; // busy streets with no bike lane
     score += (1 - c.greenShare) * 0.45; // greenbelts, bike paths & bike-lane roads
     score += (c.softUnpavedM / 1000) * 0.5; // untagged paths that might be unpaved
+    score += (c.industrialShare ?? 0) * 0.4; // truck traffic, gravel on the road
   }
   return score;
 }
@@ -2816,6 +2847,7 @@ export function pickBestRouteCandidate(
         c.greenShare >= RUN_GREENWAY_PREFERRED_SHARE &&
         c.highwayM <= 40 &&
         c.majorRoadShare <= 0.25 &&
+        (c.industrialShare ?? 0) <= 0.2 &&
         c.parkingM < 30 &&
         offGreen(c) <= minUnprotected &&
         c.diffKm / Math.max(0.1, targetDistanceKm) <= toleranceMargin
@@ -2844,6 +2876,7 @@ export function isCandidateGoodEnough(
   if (!c || !c.safe) return false;
   if (c.diffKm / Math.max(0.1, targetDistanceKm) > toleranceMargin) return false;
   if (isTrailActivityType(activity) && c.trailShare < 0.5) return false;
+  if ((activity === 'run' || isTrailActivityType(activity)) && (c.industrialShare ?? 0) > 0.15) return false;
   if (activity === 'run' && c.unprotectedCrossings > 0) return false;
   if (activity === 'run' && (c.parkingM >= 30 || c.busyRoadShare > 0.3 || c.majorRoadShare > 0.15 || c.highwayM > 40)) return false;
   if (isRoadCyclingActivity(activity) && (c.busyRoadShare > 0.2 || c.softUnpavedM > 300)) return false;
@@ -4503,6 +4536,7 @@ function mergeLegResults(legs: LegResult[], coords: [number, number][]): RealRoa
     busyRoadShare: wavg((r) => r.busyRoadShare),
     softUnpavedM: sum((r) => r.softUnpavedM),
     majorRoadShare: wavg((r) => r.majorRoadShare),
+    industrialShare: wavg((r) => r.industrialShare),
     highwayM: sum((r) => r.highwayM),
     routeNodeIds: legs.flatMap((l) => l.res.routeNodeIds ?? []),
   };
@@ -4534,7 +4568,8 @@ export async function generateComposedRoute(
   routeType: 'loop' | 'out_and_back',
   activity: ActivityType,
   budget: RoutingBudget,
-  variantIndex: number = 0
+  variantIndex: number = 0,
+  recent: [number, number][][] = []
 ): Promise<{
   coordinates: [number, number][];
   safeCrossings: SafeCrossing[];
@@ -4594,24 +4629,28 @@ export async function generateComposedRoute(
     candidates.push(c);
     return c;
   };
-  const best = () => pickBestRouteCandidate(candidates, activity, targetDistanceKm, tol);
+  // Routes shown on the last few clicks only win when nothing new is usable
+  const best = () => {
+    const fresh = candidates.filter((c) => !recent.some((r) => isSameRoute(c.coords, r)));
+    return pickBestRouteCandidate(fresh.length > 0 ? fresh : candidates, activity, targetDistanceKm, tol);
+  };
   const good = () => isCandidateGoodEnough(best(), activity, targetDistanceKm, tol);
 
   // Directions to try: network directions first (most trail / greenway), then plain compass
   // directions, rotated by variant so Regenerate shows a different route
-  const directions = (distKm: number): { bearing: number; p: [number, number] }[] => {
+  const directions = (distKm: number, rotate = true): { bearing: number; p: [number, number] }[] => {
     // Network directions first. Regenerate rotates only among the strong ones (≥ half the best),
     // so a click never swaps the greenbelt for a random compass direction.
     const net = segs.length > 0 ? pickAnchorDirections(anchorCandidates(start, segs, distKm * 0.7, distKm * 1.3), 3, 70) : [];
     const strong = net.filter((d) => d.density >= net[0].density * 0.5);
     const weak = net.filter((d) => !strong.includes(d));
-    const k = strong.length > 0 ? variantIndex % strong.length : 0;
+    const k = rotate && strong.length > 0 ? variantIndex % strong.length : 0;
     const out: { bearing: number; p: [number, number] }[] = [...strong.slice(k), ...strong.slice(0, k), ...weak].map((d) => ({
       bearing: d.bearing,
       p: d.p,
     }));
     // Compass directions only as a fallback (per-activity offset so road bike ≠ MTB from one pin)
-    const b0 = (variantIndex * 67 + (getActivityBearingOffsetRad(activity) * 180) / Math.PI + 360) % 360;
+    const b0 = ((rotate ? variantIndex * 67 : 0) + (getActivityBearingOffsetRad(activity) * 180) / Math.PI + 360) % 360;
     for (const b of [b0, b0 + 120, b0 + 240]) {
       if (out.every((o) => calculateAngleDelta(o.bearing, b) >= 60)) out.push({ bearing: b % 360, p: pointOnBearing(start, b, distKm) });
     }
@@ -4627,7 +4666,11 @@ export async function generateComposedRoute(
 
   if (routeType === 'out_and_back') {
     const wantKm = halfKm / 1.15; // aim long: the leg is cut at halfway
-    for (const dir of directions(wantKm).slice(0, 3)) {
+    // Regenerate: first the strong network directions in turn, then the others
+    const allDirs = directions(wantKm, false);
+    const startAt = allDirs.length > 0 ? variantIndex % allDirs.length : 0;
+    const rotated = [...allDirs.slice(startAt), ...allDirs.slice(0, startAt)];
+    for (const dir of rotated.slice(0, 3)) {
       let T = farthestAlong(dir.bearing, wantKm * 0.7, wantKm * 1.6) ?? dir.p;
       for (let iter = 0; iter < 3; iter++) {
         if (budget.used >= budget.maxCalls) break;
@@ -4648,20 +4691,25 @@ export async function generateComposedRoute(
     // Corner directions are fixed on the first try; later tries only resize the triangle
     // (secant on the routed length), so the distance converges instead of jumping between shapes.
     let sideKm = targetDistanceKm / 1.3 / 3;
-    const firstDirs = directions(sideKm);
-    if (firstDirs.length > 0) {
-      const bA = firstDirs[0].bearing;
-      // B 60° from A on the side with more network (alternating by variant when equal)
-      let turn = variantIndex % 2 === 0 ? 60 : -60;
-      if (segs.length > 0) {
-        const score = (t: number) => {
-          const ideal = pointOnBearing(start, bA + t, sideKm);
-          return anchorCandidates(start, segs, sideKm * 0.6, sideKm * 1.4)
-            .filter((c) => calculateDistanceMeters(c.p, ideal) <= sideKm * 400)
-            .reduce((m, c) => Math.max(m, c.density), 0);
-        };
-        if (score(-turn) > score(turn) * 1.2) turn = -turn;
-      }
+    // Loop plans: every direction × both sides (B 60° left or right of A), best first.
+    // Regenerate walks through them, so repeat clicks give genuinely different loops.
+    const planDirs = directions(sideKm, false);
+    const sideScore = (bA: number, t: number) => {
+      if (segs.length === 0) return 0;
+      const ideal = pointOnBearing(start, bA + t, sideKm);
+      return anchorCandidates(start, segs, sideKm * 0.6, sideKm * 1.4)
+        .filter((c) => calculateDistanceMeters(c.p, ideal) <= sideKm * 400)
+        .reduce((m, c) => Math.max(m, c.density), 0);
+    };
+    const plans: { bA: number; turn: number }[] = [];
+    for (const d of planDirs) {
+      const sides = sideScore(d.bearing, -60) > sideScore(d.bearing, 60) * 1.2 ? [-60, 60] : [60, -60];
+      for (const t of sides) plans.push({ bA: d.bearing, turn: t });
+    }
+    if (plans.length > 0) {
+      const plan = plans[variantIndex % plans.length];
+      const bA = plan.bA;
+      const turn = plan.turn;
       // Corner near the ideal spot, on the network when there is some within a quarter side
       const corner = (bearing: number, km: number): [number, number] => {
         const ideal = pointOnBearing(start, bearing, km);
@@ -5213,7 +5261,7 @@ export async function generateFullRoute(params: {
       );
     }
     generationVariantMap.set(variantKey, variantIndex + 1);
-    lastRouteByKey.set(variantKey, r.coordinates);
+    rememberRoute(variantKey, r.coordinates);
     rawCoordinates = r.coordinates;
     safeCrossings = r.safeCrossings;
     safeCrossingNodes = r.safeCrossingNodes;
@@ -5261,7 +5309,7 @@ export async function generateFullRoute(params: {
         // keep the first result
       }
     }
-    lastRouteByKey.set(variantKey, artResult.coordinates);
+    rememberRoute(variantKey, artResult.coordinates);
 
     rawCoordinates = artResult.coordinates;
     confidenceScore = artResult.confidenceScore;
@@ -5284,6 +5332,10 @@ export async function generateFullRoute(params: {
     const offOf = (r: { coordinates: [number, number][] }) =>
       Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
     const acceptableOff = Math.max(2 * distanceToleranceFraction(targetDistanceKm), 0.1);
+    // Time limits (update 21): the free router allows ~1 request/s, and stacking the leg-by-leg
+    // planner, the classic one and retries could take minutes.
+    const genStart = Date.now();
+    const hardDeadline = genStart + GENERATION_TIME_LIMIT_MS;
     const runVariant = async (v: number, b: RoutingBudget) => {
       let composed: Awaited<ReturnType<typeof generateComposedRoute>> = null;
       try {
@@ -5292,14 +5344,17 @@ export async function generateFullRoute(params: {
           targetDistanceKm,
           routeType as 'loop' | 'out_and_back',
           activity,
-          createRoutingBudget(36, onStatus),
-          v
+          createRoutingBudget(24, onStatus, Math.min(hardDeadline, Date.now() + COMPOSED_TIME_LIMIT_MS)),
+          v,
+          recentRoutesByKey.get(variantKey) ?? []
         );
       } catch (err) {
         console.warn('[Wayline] Leg-by-leg planning failed; using the classic planner.', err);
       }
       if (composed && composed.goodEnough && composed.coordinates.length >= 2) return composed;
+      if (composed && composed.coordinates.length >= 2 && Date.now() > hardDeadline - 8000) return composed; // no time for more
       try {
+        b.deadline = hardDeadline;
         const classic = await runClassic(v, b);
         // The classic route wins unless it misses the distance and the leg-by-leg one is closer
         return composed && offOf(classic) > acceptableOff && offOf(composed) < offOf(classic) ? composed : classic;
@@ -5312,16 +5367,18 @@ export async function generateFullRoute(params: {
     let pickedOff = Infinity;
     let lastError: unknown = null;
     let attemptsUsed = 0;
-    const previous = lastRouteByKey.get(variantKey);
+    const recent = recentRoutesByKey.get(variantKey) ?? [];
     let pickedRepeats = false;
     for (let attempt = 0; attempt < 3; attempt++) {
+      // a retry (repeat route / missed distance) only when there's time left for it
+      if (attempt > 0 && picked && Date.now() > genStart + RETRY_CUTOFF_MS) break;
       attemptsUsed = attempt + 1;
       if (attempt > 0) onStatus?.(pickedRepeats ? 'Finding a different route…' : 'Trying another direction for the right distance…');
       try {
         const r = await runVariant(variantIndex + attempt, attempt === 0 ? budget : createRoutingBudget(20, onStatus));
         const off = Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
         // A repeat of the route already on screen only wins if nothing else is usable
-        const repeats = !!previous && isSameRoute(r.coordinates, previous);
+        const repeats = recent.some((prev) => isSameRoute(r.coordinates, prev));
         const rank = off + (repeats ? 1 : 0);
         const pickedRank = pickedOff + (pickedRepeats ? 1 : 0);
         if (!picked || rank < pickedRank) {
@@ -5337,7 +5394,7 @@ export async function generateFullRoute(params: {
     if (!picked) throw lastError ?? new Error('No valid real-road route could be generated at this location.');
     // Next click continues after the variants already used, so it still shows a new route
     generationVariantMap.set(variantKey, variantIndex + attemptsUsed);
-    lastRouteByKey.set(variantKey, picked.coordinates);
+    rememberRoute(variantKey, picked.coordinates);
     rawCoordinates = picked.coordinates;
     safeCrossings = picked.safeCrossings;
     safeCrossingNodes = picked.safeCrossingNodes;
