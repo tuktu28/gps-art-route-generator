@@ -78,6 +78,8 @@ export default function App() {
   // Point to Point: finish point, and which point a map click sets
   const [isPointToPoint, setIsPointToPoint] = useState<boolean>(false);
   const [endLocation, setEndLocation] = useState<LatLng | null>(null);
+  // Point to Point step 1 result (shortest safe route) for these points
+  const [p2pSafest, setP2pSafest] = useState<{ start: LatLng; end: LatLng; activity: ActivityType; km: number } | null>(null);
   const [endAddress, setEndAddress] = useState<string>('');
   const [pickTarget, setPickTarget] = useState<'start' | 'end'>('start');
 
@@ -119,6 +121,9 @@ export default function App() {
       });
 
       setCurrentRoute(route);
+      if (params.routeType === 'point_to_point' && params.endLocation && !(params.targetDistanceKm > 0)) {
+        setP2pSafest({ start: params.startLocation, end: params.endLocation, activity: params.activity, km: route.stats.distanceKm });
+      }
       if (
         params.routeType === 'gps_art' &&
         route.startLocation &&
@@ -308,6 +313,7 @@ export default function App() {
               }}
               pickTarget={pickTarget}
               onPickTargetChange={setPickTarget}
+              p2pSafest={p2pSafest}
             />
           </div>
         </aside>
