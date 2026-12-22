@@ -65,6 +65,8 @@ interface RouteFormProps {
   onEndLocationChange?: (loc: LatLng | null, address: string) => void;
   pickTarget?: 'start' | 'end';
   onPickTargetChange?: (target: 'start' | 'end') => void;
+  /** Point to Point: the shortest safe route already found for these points (step 1 done). */
+  p2pSafest?: { start: LatLng; end: LatLng; activity: ActivityType; km: number } | null;
 }
 
 const PRESET_CITIES = [
@@ -171,6 +173,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   onEndLocationChange,
   pickTarget = 'start',
   onPickTargetChange,
+  p2pSafest = null,
 }) => {
   // Form States
   // Starts on Central Park (map + default start) but the search box itself is empty
@@ -214,6 +217,21 @@ export const RouteForm: React.FC<RouteFormProps> = ({
   const endDebounceRef = useRef<NodeJS.Timeout | null>(null);
   const endContainerRef = useRef<HTMLDivElement>(null);
   const [p2pStretch, setP2pStretch] = useState<boolean>(false);
+  const [p2pAccepted, setP2pAccepted] = useState<boolean>(false);
+  // Point to Point is two steps: 1) the shortest safe route between the points, then
+  // 2) keep it, or add distance and stretch the route between the same points
+  const samePt = (a: LatLng, b: LatLng) => Math.abs(a.lat - b.lat) < 1e-5 && Math.abs(a.lng - b.lng) < 1e-5;
+  const p2pSafestKm =
+    isP2P && p2pSafest && endLocation && p2pSafest.activity === activity && samePt(p2pSafest.start, selectedLocation) && samePt(p2pSafest.end, endLocation)
+      ? p2pSafest.km
+      : null;
+  useEffect(() => {
+    // new points / activity: back to step 1
+    if (p2pSafestKm === null) {
+      setP2pStretch(false);
+      setP2pAccepted(false);
+    }
+  }, [p2pSafestKm]);
 
   useEffect(() => {
     onRouteTypeChange?.(routeType);
@@ -548,10 +566,23 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       ? `That works out to ${timeGoalDistanceInUnit} ${unit}. Maximum is ${MAX_GOAL_DISTANCE} ${unit}.`
       : null;
 
+  const fmtUnit = (km: number) => (unit === 'km' ? km : km / KM_PER_MI).toFixed(1);
+  const p2pTargetKmNow = goalMode === 'time' ? timeGoalDistanceKm : unit === 'km' ? distanceValue : distanceValue * KM_PER_MI;
+  const p2pTooShort = isP2P && p2pStretch && p2pSafestKm !== null && p2pTargetKmNow <= p2pSafestKm * 1.02;
+  const startAddDistance = () => {
+    if (p2pSafestKm === null) return;
+    const inUnit = unit === 'km' ? p2pSafestKm : p2pSafestKm / KM_PER_MI;
+    setGoalMode('distance');
+    setDistanceValue(Math.ceil((inUnit + 1) * 2) / 2); // safest + about 1 mi / km, on a half step
+    setP2pAccepted(false);
+    setP2pStretch(true);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isP2P && !endLocation) return;
     if (timeGoalError && !(isP2P && !p2pStretch)) return;
+    if (isP2P && p2pStretch && p2pTooShort) return;
     const distanceInKm =
       goalMode === 'time' ? timeGoalDistanceKm : unit === 'km' ? distanceValue : distanceValue * KM_PER_MI;
 
@@ -986,34 +1017,69 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       {/* 5. Target Distance: Now shown for all route types */}
       <div className="flex flex-col gap-2.5 p-3.5 rounded-2xl bg-white dark:bg-[#19201D] border border-[#E5DFD3] dark:border-[#2E3C34] shadow-sm">
         {isP2P && (
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center rounded-lg bg-[#F4EFE6] dark:bg-[#121614] p-0.5 border border-[#E5DFD3] dark:border-[#2E3C34] self-start">
-              <button
-                type="button"
-                id="p2p-direct-btn"
-                onClick={() => setP2pStretch(false)}
-                className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
-                  !p2pStretch ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
-                }`}
-              >
-                Direct
-              </button>
-              <button
-                type="button"
-                id="p2p-stretch-btn"
-                onClick={() => setP2pStretch(true)}
-                className={`px-2.5 py-0.5 rounded-md text-[10px] font-semibold transition-colors cursor-pointer ${
-                  p2pStretch ? 'bg-[#2D4F3E] text-white shadow-sm' : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
-                }`}
-              >
-                Set a Distance
-              </button>
-            </div>
-            <p className="text-[11px] text-stone-600 dark:text-stone-300">
-              {p2pStretch
-                ? 'Adds a detour so the route between your points lands on this distance (it must be longer than the direct way).'
-                : 'The safest way between your points: greenways, trails and signalized crossings first, up to 30% longer than the shortest way.'}
-            </p>
+          <div className="flex flex-col gap-2" id="p2p-steps">
+            {p2pSafestKm === null ? (
+              <p className="text-[11px] text-stone-600 dark:text-stone-300">
+                <strong>Step 1:</strong> find the shortest safe route between your points (greenways, trails and signalized
+                crossings first). Then you can keep it or add distance.
+              </p>
+            ) : !p2pStretch ? (
+              p2pAccepted ? (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-emerald-900 dark:text-emerald-200">
+                  <span className="flex items-center gap-1.5">
+                    <Shield className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Shortest safe route kept · {fmtUnit(p2pSafestKm)} {unit}
+                  </span>
+                  <button type="button" id="p2p-add-distance-link" onClick={startAddDistance} className="underline font-semibold cursor-pointer">
+                    Add distance
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  <p className="text-[11px] text-stone-700 dark:text-stone-200">
+                    Shortest safe route: <strong className="font-mono">{fmtUnit(p2pSafestKm)} {unit}</strong>. Keep it, or add
+                    distance between the same points?
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      id="p2p-accept-btn"
+                      onClick={() => setP2pAccepted(true)}
+                      className="flex-1 py-1.5 rounded-lg bg-[#2D4F3E] text-white text-[11px] font-semibold cursor-pointer hover:bg-[#233F31]"
+                    >
+                      Accept this route
+                    </button>
+                    <button
+                      type="button"
+                      id="p2p-add-distance-btn"
+                      onClick={startAddDistance}
+                      className="flex-1 py-1.5 rounded-lg border border-[#2D4F3E] text-[#2D4F3E] dark:text-[#7EB89B] dark:border-[#5C8E76] text-[11px] font-semibold cursor-pointer hover:bg-[#F4EFE6] dark:hover:bg-[#25302A]"
+                    >
+                      Add distance
+                    </button>
+                  </div>
+                </div>
+              )
+            ) : (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-stone-600 dark:text-stone-300">
+                <span>
+                  Step 2: a longer route between the same points (more than the {fmtUnit(p2pSafestKm)} {unit} safest one).
+                </span>
+                <button
+                  type="button"
+                  id="p2p-back-to-safest"
+                  onClick={() => setP2pStretch(false)}
+                  className="underline font-semibold cursor-pointer shrink-0"
+                >
+                  Back
+                </button>
+              </div>
+            )}
+            {p2pStretch && p2pTooShort && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                Set more than {fmtUnit(p2pSafestKm ?? 0)} {unit}: shorter than the safest route isn't possible.
+              </p>
+            )}
           </div>
         )}
         {(!isP2P || p2pStretch) && (
@@ -1254,7 +1320,7 @@ export const RouteForm: React.FC<RouteFormProps> = ({
       <button
         type="submit"
         id="generate-route-submit-btn"
-        disabled={isLoading || (isP2P ? !endLocation || (p2pStretch && !!timeGoalError) : !!timeGoalError)}
+        disabled={isLoading || (isP2P ? !endLocation || (p2pStretch && (!!timeGoalError || p2pTooShort)) : !!timeGoalError)}
         className="w-full mt-auto pt-3.5 pb-3.5 px-4 rounded-xl bg-[#2D4F3E] hover:bg-[#233F31] active:bg-[#1C3328] text-white font-bold text-sm tracking-wide shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {isLoading ? (
@@ -1269,9 +1335,13 @@ export const RouteForm: React.FC<RouteFormProps> = ({
               {routeType === 'gps_art'
                 ? `Generate "${gpsArtText || 'RUN'}" GPS Art`
                 : isP2P
-                ? endLocation
-                  ? 'Generate Point to Point Route'
-                  : 'Pick an End Point'
+                ? !endLocation
+                  ? 'Pick an End Point'
+                  : p2pStretch
+                  ? `Generate ${distanceValue} ${unit} Point to Point`
+                  : p2pSafestKm !== null
+                  ? 'Find Another Safe Route'
+                  : 'Find Shortest Safe Route'
                 : 'Generate Optimal Route'}
             </span>
           </>
