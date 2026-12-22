@@ -31,6 +31,18 @@ import {
 import { fetchRealElevationProfile } from './elevationService';
 import { generateRoadGpsArtRoute as runGridGpsArt } from './gpsArtEngine';
 import {
+  buildTrailGraph,
+  insertNodeOnEdge,
+  nearestOnNetwork,
+  planTrailLoop,
+  planTrailOutAndBack,
+  planTrailPath,
+  reachableLengthM,
+  seededRandom,
+  type TrailGraph,
+  type TrailLine,
+} from './trailGraph';
+import {
   budgetSpent,
   createRoutingBudget,
   formatOverpassBbox,
@@ -144,10 +156,57 @@ const COMPOSED_TIME_LIMIT_MS = 25000;
 const RETRY_CUTOFF_MS = 28000;
 /** The last few routes shown per request, so Regenerate doesn't flip between the same two. */
 const recentRoutesByKey = new Map<string, [number, number][][]>();
+const RECENT_ROUTES_KEPT = 6;
+const RECENT_STORAGE_KEY = 'wayline.recentRoutes.v1';
+const IN_TESTS = typeof process !== 'undefined' && !!(process as any).env?.VITEST;
+/**
+ * Regenerate variety (update 22). Every page load gets its own random seed, so two devices (or
+ * two visits) don't walk through the same routes in the same order, and the last few routes per
+ * request are kept in this browser (localStorage, no account / server) so a reload doesn't
+ * start over with the same route. Tests use seed 0 (deterministic).
+ */
+let sessionSeed = IN_TESTS ? 0 : Math.floor(Math.random() * 2 ** 31);
+/** Deterministic pseudo-random number in [0, 1) for (session, variant, salt). */
+export function variantRandom(variantIndex: number, salt: number): number {
+  let h = (sessionSeed ^ Math.imul(variantIndex + 1, 0x9e3779b1) ^ Math.imul(salt + 7, 0x85ebca6b)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x7feb352d) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 0x846ca68b) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 2 ** 32;
+}
+/** Tests: fix the session seed (0 = the default deterministic order). */
+export function setVariantSeedForTests(seed: number): void {
+  sessionSeed = seed;
+}
+function loadStoredRecent(): void {
+  if (IN_TESTS) return;
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(RECENT_STORAGE_KEY) : null;
+    if (!raw) return;
+    const obj = JSON.parse(raw) as Record<string, [number, number][][]>;
+    for (const [k, v] of Object.entries(obj)) if (Array.isArray(v)) recentRoutesByKey.set(k, v.slice(0, RECENT_ROUTES_KEPT));
+  } catch {
+    // storage blocked or corrupt: start empty
+  }
+}
+function saveStoredRecent(): void {
+  if (IN_TESTS) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = [...recentRoutesByKey.entries()].slice(-30); // newest 30 requests
+    localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // quota / private mode: memory only
+  }
+}
+loadStoredRecent();
 const rememberRoute = (key: string, coords: [number, number][]) => {
   lastRouteByKey.set(key, coords);
-  const list = [coords, ...(recentRoutesByKey.get(key) ?? [])].slice(0, 4);
+  // stored thinned (40 points is plenty to recognise a route again)
+  const thin = coords.length > 40 ? resampleLine(coords, 40).map(([a, b]) => [+a.toFixed(5), +b.toFixed(5)] as [number, number]) : coords;
+  const list = [thin, ...(recentRoutesByKey.get(key) ?? [])].slice(0, RECENT_ROUTES_KEPT);
+  recentRoutesByKey.delete(key); // re-insert = newest
   recentRoutesByKey.set(key, list);
+  saveStoredRecent();
 };
 
 /** Evenly spaced points along a line (by distance). */
@@ -178,6 +237,25 @@ export function isSameRoute(a: [number, number][], b: [number, number][]): boole
   const near = (p: [number, number], pts: [number, number][]) =>
     pts.some((q) => calculateDistanceMeters(p, q) < 60);
   return ra.every((p) => near(p, rb)) && rb.every((p) => near(p, ra));
+}
+
+/**
+ * How much of route a lies on route b (0–1): share of evenly spaced points of a within 80 m of b.
+ * "Same route" to a person is mostly-the-same, not exactly-the-same: a loop that only differs by
+ * one block still looks like a repeat.
+ */
+export function routeOverlap(a: [number, number][], b: [number, number][]): number {
+  if (a.length < 2 || b.length < 2) return 0;
+  const ra = resampleLine(a, 60);
+  const rb = resampleLine(b, 120);
+  let hit = 0;
+  for (const p of ra) if (rb.some((q) => calculateDistanceMeters(p, q) < 80)) hit++;
+  return hit / ra.length;
+}
+
+/** Regenerate: a route counts as a repeat when ≥ 75% of it (both ways) lies on an earlier one. */
+export function isRepeatRoute(a: [number, number][], b: [number, number][]): boolean {
+  return isSameRoute(a, b) || Math.min(routeOverlap(a, b), routeOverlap(b, a)) >= 0.75;
 }
 
 export function resetGenerationVariantsForTests(): void {
@@ -3018,6 +3096,8 @@ export function insertViasIntoWaypoints(
   return out;
 }
 
+export const ROAD_BIKE_P2P_UNPAVED_MESSAGE =
+  'Every way between these two points uses an unpaved (or unmarked) path, and Road Bike never rides dirt or gravel. Try moving the start or end point a little, onto a paved street.';
 export const ROAD_BIKE_UNPAVED_MESSAGE =
   'No fully paved route could be found from this start point. Road Bike never uses dirt or gravel, so try moving the pin, changing the distance, or the other route type.';
 
@@ -4631,10 +4711,16 @@ export async function generateComposedRoute(
   };
   // Routes shown on the last few clicks only win when nothing new is usable
   const best = () => {
-    const fresh = candidates.filter((c) => !recent.some((r) => isSameRoute(c.coords, r)));
+    const fresh = candidates.filter((c) => !recent.some((r) => isRepeatRoute(c.coords, r)));
     return pickBestRouteCandidate(fresh.length > 0 ? fresh : candidates, activity, targetDistanceKm, tol);
   };
-  const good = () => isCandidateGoodEnough(best(), activity, targetDistanceKm, tol);
+  const isFresh = (c: RouteCandidate | null) => !!c && !recent.some((r) => isRepeatRoute(c.coords, r));
+  // Good enough to stop = good AND not a route shown on the last few clicks
+  const good = () => {
+    const b = best();
+    return isCandidateGoodEnough(b, activity, targetDistanceKm, tol) && isFresh(b);
+  };
+  const vr = (salt: number) => variantRandom(variantIndex, salt);
 
   // Directions to try: network directions first (most trail / greenway), then plain compass
   // directions, rotated by variant so Regenerate shows a different route
@@ -4656,11 +4742,13 @@ export async function generateComposedRoute(
     }
     return out;
   };
-  const farthestAlong = (bearing: number, minKm: number, maxKm: number): [number, number] | null => {
+  const farthestAlong = (bearing: number, minKm: number, maxKm: number, r = 0): [number, number] | null => {
     if (segs.length === 0) return null;
-    const c = anchorCandidates(start, segs, minKm, maxKm)
+    const cs = anchorCandidates(start, segs, minKm, maxKm)
       .filter((x) => calculateAngleDelta(x.bearing, bearing) <= 30)
-      .sort((x, y) => y.dKm - x.dKm)[0];
+      .sort((x, y) => y.dKm - x.dKm);
+    // r > 0 (Regenerate): any of the far candidates, so the route can take another branch
+    const c = cs[Math.min(cs.length - 1, Math.floor(r * Math.min(4, cs.length)))];
     return c ? c.p : null;
   };
 
@@ -4670,8 +4758,15 @@ export async function generateComposedRoute(
     const allDirs = directions(wantKm, false);
     const startAt = allDirs.length > 0 ? variantIndex % allDirs.length : 0;
     const rotated = [...allDirs.slice(startAt), ...allDirs.slice(0, startAt)];
-    for (const dir of rotated.slice(0, 3)) {
-      let T = farthestAlong(dir.bearing, wantKm * 0.7, wantKm * 1.6) ?? dir.p;
+    for (const [di, dir0] of rotated.slice(0, 3).entries()) {
+      // Regenerate: the direction wobbles ±20° and the turnaround may sit on another far branch
+      const dir =
+        variantIndex === 0 && di === 0
+          ? dir0
+          : { bearing: (dir0.bearing + (vr(11 + di) - 0.5) * 40 + 360) % 360, p: dir0.p };
+      let T =
+        farthestAlong(dir.bearing, wantKm * 0.7, wantKm * 1.6, variantIndex === 0 ? 0 : vr(21 + di)) ??
+        (dir === dir0 ? dir0.p : pointOnBearing(start, dir.bearing, wantKm));
       for (let iter = 0; iter < 3; iter++) {
         if (budget.used >= budget.maxCalls) break;
         budget.onStatus?.(iter === 0 ? 'Routing out & back…' : 'Moving the turnaround…');
@@ -4707,9 +4802,23 @@ export async function generateComposedRoute(
       for (const t of sides) plans.push({ bA: d.bearing, turn: t });
     }
     if (plans.length > 0) {
-      const plan = plans[variantIndex % plans.length];
-      const bA = plan.bA;
-      const turn = plan.turn;
+      // Regenerate: start at this click's plan, wobble its shape (direction ±20°, corner angle
+      // 45–75°, uneven sides), and move on to the next plan when the loop repeats a recent one
+      const baseSideKm = sideKm;
+      let planIdx = variantIndex % plans.length;
+      let switches = 0;
+      const shapeOf = (k: number) => {
+        const jitter = variantIndex === 0 && k === 0 ? 0 : 1;
+        const p = plans[(planIdx + plans.length) % plans.length];
+        const turnMag = 60 + jitter * (vr(31 + k) - 0.5) * 30;
+        return {
+          bA: (p.bA + jitter * (vr(41 + k) - 0.5) * 40 + 360) % 360,
+          turn: Math.sign(p.turn) * turnMag,
+          skewA: 1 + jitter * (vr(51 + k) - 0.5) * 0.3,
+          skewB: 1 + jitter * (vr(61 + k) - 0.5) * 0.3,
+        };
+      };
+      let shape = shapeOf(0);
       // Corner near the ideal spot, on the network when there is some within a quarter side
       const corner = (bearing: number, km: number): [number, number] => {
         const ideal = pointOnBearing(start, bearing, km);
@@ -4719,12 +4828,12 @@ export async function generateComposedRoute(
         )[0];
         return near ? near.p : ideal;
       };
-      const tried: { side: number; got: number }[] = [];
-      for (let attempt = 0; attempt < 5 && !good(); attempt++) {
-        if (budget.used >= budget.maxCalls - 2) break;
-        const A = corner(bA, sideKm);
-        const B = corner(bA + turn, sideKm);
-        budget.onStatus?.(attempt === 0 ? 'Routing the loop leg by leg…' : 'Resizing the loop…');
+      let tried: { side: number; got: number }[] = [];
+      for (let attempt = 0; attempt < 6 && !good(); attempt++) {
+        if (budget.used >= budget.maxCalls - 2 || budgetSpent(budget)) break;
+        const A = corner(shape.bA, sideKm * shape.skewA);
+        const B = corner(shape.bA + shape.turn, sideKm * shape.skewB);
+        budget.onStatus?.(attempt === 0 ? 'Routing the loop leg by leg…' : switches > 0 && tried.length === 0 ? 'Trying a different loop…' : 'Resizing the loop…');
         const legs: LegResult[] = [];
         for (const [a, b] of [
           [s0, A],
@@ -4747,7 +4856,16 @@ export async function generateComposedRoute(
           }
         }
         const coords = eliminateSpursAndInAndOuts(joined, true);
-        record(coords, mergeLegResults(legs, coords), [s0, A, B, s0]);
+        const cand = record(coords, mergeLegResults(legs, coords), [s0, A, B, s0]);
+        // Same loop as a recent click: a resize won't change that, so switch to the next plan
+        if (cand && !isFresh(cand) && switches < 2) {
+          switches++;
+          planIdx++;
+          shape = shapeOf(switches);
+          sideKm = baseSideKm;
+          tried = [];
+          continue;
+        }
         const got = calculateTotalDistanceKm(coords);
         tried.push({ side: sideKm, got });
         if (Math.abs(got - targetDistanceKm) / targetDistanceKm <= tol) break;
@@ -4784,6 +4902,147 @@ export async function generateComposedRoute(
     surfaceType: winner.audit?.surfaceType,
     goodEnough: isCandidateGoodEnough(winner, activity, targetDistanceKm, tol),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Hike / MTB on the trail network itself (update 22)
+// ---------------------------------------------------------------------------
+
+/** Pin farther than this from any trail: leave it to the street planners. */
+const TRAIL_NET_MAX_ACCESS_M = 1500;
+/** Pin closer than this to a trail counts as "on the trail" (no street connection). */
+const TRAIL_NET_ON_TRAIL_M = 40;
+
+/** Trail lines (with a cost: proper trails 1, gravel / connectors a bit more) for the graph. */
+function trailLinesFor(corridors: CorridorNode[], activity: ActivityType): TrailLine[] {
+  const types = trailTypesForActivity(activity);
+  const cost = (c: CorridorNode) =>
+    activity === 'mountain_bike' ? (c.type === 'mtb_trail' ? 1 : c.type === 'trail' ? 1.1 : 1.2) : 1;
+  return corridors
+    .filter((c) => types.includes(c.type) && c.geometry && c.geometry.length >= 2)
+    .map((c) => ({ coords: c.geometry, cost: cost(c) }));
+}
+
+/** The graph plus a node at the point of the network nearest p (split into its edge). */
+function trailGraphFrom(
+  corridors: CorridorNode[],
+  activity: ActivityType,
+  p: [number, number]
+): { g: TrailGraph; node: number; accessM: number; q: [number, number] } | null {
+  const lines = trailLinesFor(corridors, activity);
+  if (lines.length === 0) return null;
+  const g = buildTrailGraph(lines);
+  if (g.edges.length === 0) return null;
+  const near = nearestOnNetwork(g, p);
+  if (!near || near.d > TRAIL_NET_MAX_ACCESS_M) return null;
+  const node = insertNodeOnEdge(g, near.edge, near.seg, near.q);
+  return { g, node, accessM: near.d, q: near.q };
+}
+
+/**
+ * Hike / MTB Loop or Out & Back routed on the trail lines themselves (no street routing once on
+ * the network, so the route can't wander onto residential streets). Returns null when there is
+ * no usable trail network around the pin; the street-based planners run then.
+ */
+export async function generateTrailNetworkRoute(
+  start: LatLng,
+  targetDistanceKm: number,
+  routeType: 'loop' | 'out_and_back',
+  activity: ActivityType,
+  budget: RoutingBudget,
+  variantIndex: number = 0,
+  recent: [number, number][][] = []
+): Promise<{
+  coordinates: [number, number][];
+  safeCrossings: SafeCrossing[];
+  safeCrossingNodes: SafeCrossingNode[];
+  routeNodeIds: number[];
+  technicalWarnings?: TechnicalSegmentWarning[];
+  gravelFallbackUsed?: boolean;
+  safetyFallbackUsed?: boolean;
+  terrainFocus?: string;
+  surfaceType?: string;
+  goodEnough: boolean;
+} | null> {
+  if (!isTrailActivityType(activity)) return null;
+  const s0: [number, number] = [start.lat, start.lng];
+  budget.onStatus?.('Finding trails…');
+  const discovered = await discoverCorridorAndCrossingContext(
+    start,
+    Math.min(12, Math.max(2, targetDistanceKm * (routeType === 'loop' ? 0.35 : 0.55))),
+    activity,
+    []
+  );
+  const tg = trailGraphFrom(discovered.corridors, activity, s0);
+  if (!tg) return null;
+  const { g, node, accessM, q } = tg;
+
+  // Pin off the trail: walk / ride the street router to the nearest trail point (one request)
+  let access: [number, number][] = [];
+  if (accessM > TRAIL_NET_ON_TRAIL_M) {
+    budget.onStatus?.('Connecting to the trail…');
+    const res = await fetchRealRoadPath([s0, q], activity, { allowUTurns: true, budget, skipOverpassAudit: true });
+    access = res && res.coordinates.length >= 2 ? res.coordinates : [s0, q];
+  }
+  const accessKm = access.length >= 2 ? calculateTotalDistanceKm(access) : 0;
+  const netKm = targetDistanceKm - 2 * accessKm;
+  if (netKm < targetDistanceKm * 0.4) return null; // mostly street: not a trail route
+  if (reachableLengthM(g, node) < (routeType === 'loop' ? netKm * 0.5 : netKm * 0.25) * 1000) return null;
+
+  const rand = seededRandom(Math.floor(variantRandom(variantIndex, 97) * 2 ** 31));
+  const wrap = (c: [number, number][]) => (access.length >= 2 ? [...access, ...c.slice(1), ...[...access].reverse().slice(1)] : c);
+  const repeats = (c: [number, number][]) => recent.some((r) => isRepeatRoute(wrap(c), r));
+  budget.onStatus?.(routeType === 'loop' ? 'Building a loop on the trails…' : 'Building an out & back on the trails…');
+  const plan =
+    routeType === 'loop'
+      ? planTrailLoop(g, node, netKm * 1000, rand, repeats) ?? planTrailOutAndBack(g, node, netKm * 1000, rand, repeats)
+      : planTrailOutAndBack(g, node, netKm * 1000, rand, repeats);
+  if (!plan || plan.coords.length < 2) return null;
+  const coords = wrap(plan.coords);
+
+  const tol = distanceToleranceFraction(targetDistanceKm);
+  const km = calculateTotalDistanceKm(coords);
+  const off = Math.abs(km - targetDistanceKm) / targetDistanceKm;
+  const ctx = getAreaContextFor(coords);
+  const safeCrossings = ctx ? detectCrossingsGeometric(ctx, coords) : [];
+  const technicalWarnings = collectTechnicalWarnings(coords, discovered.corridors, activity);
+  const mtbTrails = discovered.corridors.some((c) => c.type === 'mtb_trail');
+  return {
+    coordinates: coords,
+    safeCrossings,
+    safeCrossingNodes: discovered.safeCrossingNodes.length > 0 ? discovered.safeCrossingNodes : getAreaContextNear(start)?.signals ?? [],
+    routeNodeIds: [],
+    technicalWarnings: technicalWarnings.length > 0 ? technicalWarnings : undefined,
+    gravelFallbackUsed:
+      (activity === 'mountain_bike' && !mtbTrails && discovered.corridors.some((c) => c.type === 'gravel_path')) || undefined,
+    terrainFocus: activity === 'mountain_bike' ? (mtbTrails ? 'MTB Trail Network' : 'Gravel & Dirt Paths') : 'Trail Network',
+    surfaceType: 'Mapped trails (OSM)',
+    goodEnough: off <= tol && !repeats(plan.coords) && (routeType === 'out_and_back' || plan.retraceShare <= 0.5),
+  };
+}
+
+/**
+ * Hike Point to Point on the trail network: the shortest way along trails between the two
+ * points, when both are near the network and it isn't much longer than the street way.
+ */
+function trailNetworkPointToPoint(
+  start: [number, number],
+  end: [number, number],
+  corridors: CorridorNode[],
+  activity: ActivityType
+): [number, number][] | null {
+  const a = trailGraphFrom(corridors, activity, start);
+  if (!a || a.accessM > 400) return null;
+  const near = nearestOnNetwork(a.g, end);
+  if (!near || near.d > 400) return null;
+  const endNode = insertNodeOnEdge(a.g, near.edge, near.seg, near.q);
+  const path = planTrailPath(a.g, a.node, endNode);
+  if (!path) return null;
+  const out: [number, number][] = [];
+  if (a.accessM > 5) out.push(start);
+  out.push(...path);
+  if (near.d > 5) out.push(end);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -4907,7 +5166,8 @@ export async function generatePointToPointRoute(
   activity: ActivityType,
   budget: RoutingBudget = createRoutingBudget(20),
   variantIndex: number = 0,
-  previous?: [number, number][]
+  previous?: [number, number][],
+  recentRoutes: [number, number][][] = []
 ): Promise<{
   coordinates: [number, number][];
   safeCrossings: SafeCrossing[];
@@ -4977,7 +5237,10 @@ export async function generatePointToPointRoute(
   }
   const directKm = kmOf(direct);
   const stretch = !!targetDistanceKm && targetDistanceKm > directKm;
-  const tol = targetDistanceKm ? distanceToleranceFraction(targetDistanceKm) : P2P_DIRECT_SLACK;
+  // Direct mode = shortest SAFE way: a run may go up to 45% longer to stay on the greenbelt,
+  // a road ride 40% to stay on paved, quieter roads
+  const directSlack = activity === 'run' ? 0.45 : isRoadCycling ? 0.4 : P2P_DIRECT_SLACK;
+  const tol = targetDistanceKm ? distanceToleranceFraction(targetDistanceKm) : directSlack;
   if (targetDistanceKm && targetDistanceKm < directKm * (1 - tol)) {
     throw new PointToPointTooShortError(directKm);
   }
@@ -4986,11 +5249,34 @@ export async function generatePointToPointRoute(
 
   // 2. Along the best greenway / bike path / trail between the points
   if (isTrail || activity === 'run' || isRoadCycling) {
-    const maxSum = stretch ? goalKm / routeFactor : straightKm * 1.3;
+    const maxSum = stretch ? goalKm / routeFactor : straightKm * (1 + directSlack);
     const wps = buildPointToPointCorridorWaypoints(start, end, corridors, activity, maxSum, variantIndex);
     if (wps && budget.used < budget.maxCalls) {
       budget.onStatus?.(isTrail ? 'Routing along trails…' : 'Routing along greenways…');
       add(await route(wps), wps);
+    }
+  }
+
+  // 2b. Hike: the way along the trail network itself (no street routing), when there is one
+  if (activity === 'hike' && !stretch) {
+    const path = trailNetworkPointToPoint(s, e, corridors, activity);
+    if (path && calculateTotalDistanceKm(path) <= directKm * 1.6) {
+      const ctx = getAreaContextFor(path);
+      raws.push({
+        coords: path,
+        res: {
+          coordinates: path,
+          distanceKm: calculateTotalDistanceKm(path),
+          safeCrossings: ctx ? detectCrossingsGeometric(ctx, path) : [],
+          crossingsVerified: !!ctx,
+          hasProhibitedRamps: false,
+          hasAirportProximity: false,
+          hasHighSpeedRoad: false,
+          hasUnpavedTrail: false,
+          routeNodeIds: [],
+        },
+        wps: [s, e],
+      });
     }
   }
 
@@ -5038,6 +5324,23 @@ export async function generatePointToPointRoute(
     }
   }
 
+  // Road bike: every way found so far rides dirt (paths without a paved tag are common on
+  // greenbelt connectors) → detour points off the line, both sides, until one is clean
+  if (isRoadCycling && raws.length > 0 && raws.every((r) => r.res.hasUnpavedTrail || r.res.suspectUnpaved)) {
+    budget.onStatus?.('Avoiding unpaved sections…');
+    for (const [f, side] of [
+      [0.15, 1],
+      [0.15, -1],
+      [0.3, 1],
+      [0.3, -1],
+    ] as [number, 1 | -1][]) {
+      if (budget.used >= budget.maxCalls || budgetSpent(budget)) break;
+      const d = perpendicularDetourPoint(start, end, Math.max(0.3, f * straightKm), side);
+      const r = add(await route([s, d, e]), [s, d, e]);
+      if (r && !r.res.hasUnpavedTrail && !r.res.suspectUnpaved) break;
+    }
+  }
+
   const build = (r: Raw) =>
     buildRouteCandidate(r.coords, r.res, activity, goalKm, [], trailSegments, r.wps, greenSegments);
   let candidates = raws.map(build);
@@ -5062,13 +5365,14 @@ export async function generatePointToPointRoute(
   }
 
   // Regenerate: never hand back the route already on screen when another one works
-  if (previous && previous.length > 1) {
-    const fresh = candidates.filter((c) => !isSameRoute(c.coords, previous));
+  const recentP2P = [...(previous && previous.length > 1 ? [previous] : []), ...recentRoutes];
+  if (recentP2P.length > 0) {
+    const fresh = candidates.filter((c) => !recentP2P.some((r) => isRepeatRoute(c.coords, r)));
     if (fresh.length > 0) candidates = fresh;
   }
 
   const winner = pickBestRouteCandidate(candidates, activity, goalKm, tol);
-  if (!winner) throw new Error(isRoadCycling ? ROAD_BIKE_UNPAVED_MESSAGE : 'No route could be found between these two points.');
+  if (!winner) throw new Error(isRoadCycling ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : 'No route could be found between these two points.');
 
   const technicalWarnings = collectTechnicalWarnings(winner.coords, corridors, activity);
   return {
@@ -5200,7 +5504,7 @@ export async function generateFullRoute(params: {
   const variantIndex =
     typeof params.variantIndex === 'number'
       ? params.variantIndex
-      : generationVariantMap.get(variantKey) ?? 0;
+      : generationVariantMap.get(variantKey) ?? (IN_TESTS ? 0 : Math.floor(Math.random() * 1000));
   generationVariantMap.set(variantKey, variantIndex + 1);
 
   const budget = createRoutingBudget(20, onStatus);
@@ -5242,7 +5546,7 @@ export async function generateFullRoute(params: {
     const previous = lastRouteByKey.get(variantKey);
     let r: Awaited<ReturnType<typeof generatePointToPointRoute>>;
     try {
-      r = await generatePointToPointRoute(startLocation, endLocation, p2pTargetKm, activity, budget, variantIndex, previous);
+      r = await generatePointToPointRoute(startLocation, endLocation, p2pTargetKm, activity, budget, variantIndex, previous, recentRoutesByKey.get(variantKey) ?? []);
     } catch (err) {
       if (err instanceof PointToPointTooShortError) {
         throw new Error(
@@ -5336,7 +5640,26 @@ export async function generateFullRoute(params: {
     // planner, the classic one and retries could take minutes.
     const genStart = Date.now();
     const hardDeadline = genStart + GENERATION_TIME_LIMIT_MS;
+    const isTrailGen = activity === 'hike' || activity === 'mountain_bike';
     const runVariant = async (v: number, b: RoutingBudget) => {
+      // Hike / MTB: on the trail network itself first; a trail route that lands on the
+      // distance beats any street-routed one
+      if (isTrailGen) {
+        try {
+          const t = await generateTrailNetworkRoute(
+            startLocation,
+            targetDistanceKm,
+            routeType as 'loop' | 'out_and_back',
+            activity,
+            b,
+            v,
+            recentRoutesByKey.get(variantKey) ?? []
+          );
+          if (t && (t.goodEnough || offOf(t) <= acceptableOff)) return t;
+        } catch (err) {
+          console.warn('[Wayline] Trail-network planning failed; using the street planners.', err);
+        }
+      }
       let composed: Awaited<ReturnType<typeof generateComposedRoute>> = null;
       try {
         composed = await generateComposedRoute(
@@ -5378,7 +5701,7 @@ export async function generateFullRoute(params: {
         const r = await runVariant(variantIndex + attempt, attempt === 0 ? budget : createRoutingBudget(20, onStatus));
         const off = Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
         // A repeat of the route already on screen only wins if nothing else is usable
-        const repeats = recent.some((prev) => isSameRoute(r.coordinates, prev));
+        const repeats = recent.some((prev) => isRepeatRoute(r.coordinates, prev));
         const rank = off + (repeats ? 1 : 0);
         const pickedRank = pickedOff + (pickedRepeats ? 1 : 0);
         if (!picked || rank < pickedRank) {
@@ -5469,7 +5792,7 @@ export async function generateFullRoute(params: {
         retryCount: (params.retryCount ?? 0) + 1,
       });
     }
-    throw new Error(ROAD_BIKE_UNPAVED_MESSAGE);
+    throw new Error(isP2P ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : ROAD_BIKE_UNPAVED_MESSAGE);
   }
 
   // Road bike: say so when road surfaces couldn't be checked (map-data servers down)
