@@ -2924,7 +2924,10 @@ export function pickBestRouteCandidate(
 ): RouteCandidate | null {
   let pool = candidates;
   if (isRoadCyclingActivity(activity)) {
-    pool = pool.filter((c) => !c.knownUnpaved);
+    // Road bike PREFERS paved (update 24): a route with an unpaved stretch is used only when no
+    // paved one was found, and it is labelled. It is never a reason to fail.
+    const paved = pool.filter((c) => !c.knownUnpaved);
+    if (paved.length > 0) pool = paved;
   }
   if (pool.length === 0) return null;
   const safe = pool.filter((c) => c.safe);
@@ -3765,7 +3768,7 @@ export async function generateRoadLoopRoute(
   const winner = currentBest();
   if (!winner || winner.coords.length < 2) {
     throw new Error(
-      isRoadCycling && candidates.length > 0
+      false
         ? ROAD_BIKE_UNPAVED_MESSAGE
         : 'Unable to build a real-road loop at this location. Try moving the start pin onto a nearby street or adjusting the distance.'
     );
@@ -4488,7 +4491,7 @@ export async function generateRoadOutAndBackRoute(
   const winner = currentBest();
   if (!winner || winner.coords.length < 2) {
     throw new Error(
-      isRoadCycling && candidates.length > 0
+      false
         ? ROAD_BIKE_UNPAVED_MESSAGE
         : 'Unable to build a real-road Out & Back route here. Try another starting point or target distance.'
     );
@@ -4551,7 +4554,10 @@ async function routeNetworkLeg(
   budget: RoutingBudget,
   sh: LegShared,
   variantIndex: number,
-  auditWithinKm?: number
+  auditWithinKm?: number,
+  /** Resize passes: the direct way only (1 request instead of up to 3), so a loop can be
+   *  resized more times inside the time limit (update 24). */
+  cheap = false
 ): Promise<LegResult | null> {
   const route = (wps: [number, number][]) =>
     fetchRealRoadPath(wps, activity, {
@@ -4581,14 +4587,14 @@ async function routeNetworkLeg(
     straightKm * 1.3,
     variantIndex
   );
-  if (wps && budget.used < budget.maxCalls) add(await route(wps), wps);
+  if (!cheap && wps && budget.used < budget.maxCalls) add(await route(wps), wps);
   if (raws.length === 0) return null;
   const directKm = Math.min(...raws.map((r) => calculateTotalDistanceKm(r.res.coordinates)));
   const build = (r: Raw) =>
     buildRouteCandidate(r.res.coordinates, r.res, activity, directKm, [], sh.trailSegments, r.wps, sh.greenSegments);
   let cands = raws.map(build);
   // Run: unprotected street crossings (not a greenway's own) → nearby signals
-  if (activity === 'run' && budget.used < budget.maxCalls) {
+  if (!cheap && activity === 'run' && budget.used < budget.maxCalls) {
     const best = pickBestRouteCandidate(cands, activity, directKm, 0.3);
     const off = best
       ? best.safeCrossings
@@ -4864,7 +4870,8 @@ export async function generateComposedRoute(
           [A, B],
           [B, s0],
         ] as [[number, number], [number, number]][]) {
-          const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex);
+          // first pass of each plan in full (greenway corridor, safe crossings); resizes cheap
+          const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex, undefined, tried.length > 0);
           if (!leg) break;
           legs.push(leg);
         }
@@ -5398,7 +5405,7 @@ export async function generatePointToPointRoute(
   }
 
   const winner = pickBestRouteCandidate(candidates, activity, goalKm, tol);
-  if (!winner) throw new Error(isRoadCycling ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : 'No route could be found between these two points.');
+  if (!winner) throw new Error('No route could be found between these two points.');
 
   const technicalWarnings = collectTechnicalWarnings(winner.coords, corridors, activity);
   return {
@@ -5733,7 +5740,8 @@ export async function generateFullRoute(params: {
         const repeats = recent.some((prev) => isRepeatRoute(r.coordinates, prev));
         const idx = isRoadBikeGen ? getUnpavedIndexFor(r.coordinates) : null;
         const dirt = !!idx && findUnpavedAlongRoute(idx, r.coordinates).found;
-        const rank = off + (repeats ? 1 : 0) + (off > acceptableOff ? 3 : 0) + (dirt ? 6 : 0);
+        const rank = off + (repeats ? 1 : 0) + (off > acceptableOff ? 3 : 0) + (dirt ? 0.6 : 0);
+        console.info('[Wayline] variant', variantIndex + attempt, '→', calculateTotalDistanceKm(r.coordinates).toFixed(2), 'km', { off: +off.toFixed(3), repeats, dirt });
         if (!picked || rank < pickedRank) {
           picked = r;
           pickedOff = off;
@@ -5773,27 +5781,27 @@ export async function generateFullRoute(params: {
 
   const actualDistanceKm = calculateTotalDistanceKm(rawCoordinates);
 
-  // Never hand back a route far from the requested distance (e.g. 13.1 mi asked, 5.2 mi found).
-  // Beyond twice the normal window, explain what happened instead.
+  // Distance (update 24): within the normal window → fine. Up to 25% off → show the route with a
+  // note ("closest we found") instead of an error. Only beyond that (e.g. 13.1 mi asked, 5.2 mi
+  // found) explain what happened instead.
+  let distanceNote: string | undefined;
   if (routeType !== 'gps_art' && !isP2P) {
     const off = Math.abs(actualDistanceKm - targetDistanceKm) / targetDistanceKm;
-    if (off > Math.max(2 * distanceToleranceFraction(targetDistanceKm), 0.1)) {
+    const inMi = unit !== 'km';
+    const fmt = (km: number) => (inMi ? km / 1.60934 : km).toFixed(1);
+    const u = inMi ? 'mi' : 'km';
+    if (off > 0.25) {
       forgetLastRoute(variantKey);
-      const inMi = unit !== 'km';
-      const fmt = (km: number) => (inMi ? km / 1.60934 : km).toFixed(1);
-      const u = inMi ? 'mi' : 'km';
       const kind = routeType === 'loop' ? 'loop' : 'out & back';
-      const constraint =
-        activity === 'road_bike' || activity === 'bike'
-          ? ' on paved roads only'
-          : activity === 'hike' || activity === 'mountain_bike'
-          ? ' on trails'
-          : '';
+      const constraint = activity === 'hike' || activity === 'mountain_bike' ? ' on trails' : '';
       throw new Error(
         `Couldn't build a ${fmt(targetDistanceKm)} ${u} ${kind}${constraint} from this start point — the closest was ${fmt(
           actualDistanceKm
         )} ${u}. Try moving the pin, a different distance, or ${routeType === 'loop' ? 'Out & Back' : 'a Loop'}.`
       );
+    }
+    if (off > Math.max(distanceToleranceFraction(targetDistanceKm), 0.05)) {
+      distanceNote = `Closest we found: ${fmt(actualDistanceKm)} ${u} (you asked for ${fmt(targetDistanceKm)} ${u}).`;
     }
   }
 
@@ -5806,28 +5814,16 @@ export async function generateFullRoute(params: {
       : Promise.resolve(null),
   ]);
 
-  // Road bike never rides dirt (R5): if the final real-tag check (Overpass) or the unpaved-path
-  // index (Postpass) still finds unpaved surface, try the next route variant once, and otherwise
-  // refuse rather than show a dirt route.
+  // Road bike prefers paved (update 24): measure any unpaved / unmarked stretch on the finished
+  // route and label it on the map; never refuse the route for it.
   const finalIndex = isRoadBikeGen ? getUnpavedIndexFor(rawCoordinates) : null;
   const finalIndexMatch = finalIndex ? findUnpavedAlongRoute(finalIndex, rawCoordinates) : null;
-  if (
-    isRoadBikeGen &&
-    routeType !== 'gps_art' &&
-    ((finalAudit && !finalAudit.auditFailed && finalAudit.hasUnpavedTrail) || finalIndexMatch?.found)
-  ) {
-    forgetLastRoute(variantKey);
-    if ((params.retryCount ?? 0) < 1) {
-      onStatus?.('Avoiding an unpaved section…');
-      return generateFullRoute({
-        ...params,
-        variantIndex: variantIndex + 1,
-        retryCount: (params.retryCount ?? 0) + 1,
-      });
-    }
-    const where = finalIndexMatch?.names?.length ? ` (unpaved / unmarked section: ${finalIndexMatch.names.slice(0, 3).join(', ')})` : '';
-    if (finalIndexMatch?.found) console.warn('[Wayline] Road bike: unpaved section at', finalIndexMatch.points.slice(0, 5));
-    throw new Error((isP2P ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : ROAD_BIKE_UNPAVED_MESSAGE) + where);
+  let unpavedKm: number | undefined;
+  let unpavedNames: string[] | undefined;
+  if (isRoadBikeGen && routeType !== 'gps_art' && finalIndexMatch?.found) {
+    unpavedKm = Math.round(finalIndexMatch.totalM / 10) / 100;
+    unpavedNames = finalIndexMatch.names.slice(0, 3);
+    console.info('[Wayline] Road bike: route includes', unpavedKm, 'km unpaved / unmarked', unpavedNames, finalIndexMatch.points.slice(0, 3));
   }
 
   // Road bike: say so when road surfaces couldn't be checked (map-data servers down)
@@ -5912,6 +5908,9 @@ export async function generateFullRoute(params: {
     elevationProfile: eleData.profile,
     elevationAvailable: eleData.elevationSource === 'open-meteo',
     surfaceUnverified: surfaceUnverified || undefined,
+    unpavedKm,
+    unpavedNames: unpavedNames && unpavedNames.length > 0 ? unpavedNames : undefined,
+    distanceNote,
     crossingsUnchecked: !crossingsChecked || undefined,
     stats: finalStats,
     safeCrossings,
