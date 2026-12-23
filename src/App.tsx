@@ -390,6 +390,24 @@ export default function App() {
                 </div>
               )}
 
+              {currentRoute?.unpavedKm !== undefined && currentRoute.unpavedKm > 0 && (
+                <div
+                  title={`No all-paved route was found from here, so this one includes about ${(unit === 'km' ? currentRoute.unpavedKm : currentRoute.unpavedKm / 1.60934).toFixed(1)} ${unit === 'km' ? 'km' : 'mi'} of unpaved or unmarked path${currentRoute.unpavedNames?.length ? ` (${currentRoute.unpavedNames.join(', ')})` : ''}. Regenerate may find a paved one.`}
+                  className="px-2.5 py-1 rounded-full bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-amber-800 dark:text-amber-200 flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span className="font-semibold">
+                    Includes {(unit === 'km' ? currentRoute.unpavedKm : currentRoute.unpavedKm / 1.60934).toFixed(1)} {unit === 'km' ? 'km' : 'mi'} Unpaved
+                  </span>
+                </div>
+              )}
+
+              {currentRoute?.distanceNote && (
+                <div className="px-2.5 py-1 rounded-full bg-stone-50/95 dark:bg-stone-900/90 border border-stone-300 dark:border-stone-600 shadow-md backdrop-blur-sm text-[10px] font-mono text-stone-700 dark:text-stone-200 flex items-center gap-1.5">
+                  <span className="font-semibold">{currentRoute.distanceNote}</span>
+                </div>
+              )}
+
               {currentRoute?.gravelFallbackUsed && (
                 <div className="px-2.5 py-1 rounded-full bg-sky-50/95 dark:bg-sky-950/90 border border-sky-300 dark:border-sky-700 shadow-md backdrop-blur-sm text-[10px] font-mono text-sky-800 dark:text-sky-200 flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-sky-500" />
