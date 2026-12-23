@@ -20,6 +20,9 @@ export interface TrailLine {
   coords: Pt[];
   /** Cost multiplier (1 = preferred trail, > 1 = less wanted connector). */
   cost?: number;
+  /** One-way (road bike on one-way streets): only in the direction of coords. */
+  oneway?: boolean;
+  /** Extra cost (metres-equivalent) at each END node of this line's pieces, set per node later. */
 }
 
 interface Edge {
@@ -28,6 +31,10 @@ interface Edge {
   lenM: number;
   cost: number;
   coords: Pt[];
+  /** Only a → b may be used. */
+  oneway?: boolean;
+  /** Extra cost added once when this edge is used (e.g. an unsignalized busy crossing at an end). */
+  extra?: number;
 }
 
 export interface TrailGraph {
@@ -112,7 +119,9 @@ class SegIndex {
  * line (the data is simplified, so a T-junction vertex can be missing) is joined onto it.
  */
 export function buildTrailGraph(input: TrailLine[], snapM = 8): TrailGraph {
-  const lines = input.filter((l) => l.coords.length >= 2).map((l) => ({ coords: l.coords.slice(), cost: l.cost ?? 1 }));
+  const lines = input
+    .filter((l) => l.coords.length >= 2)
+    .map((l) => ({ coords: l.coords.slice(), cost: l.cost ?? 1, oneway: !!l.oneway }));
   // 1. snap dangling ends onto nearby lines (insert a vertex there)
   const idx = new SegIndex(lines.map((l) => l.coords));
   const counts = new Map<string, number>();
@@ -179,14 +188,14 @@ export function buildTrailGraph(input: TrailLine[], snapM = 8): TrailGraph {
       const a = nodeFor(piece[0]);
       const b = nodeFor(piece[piece.length - 1]);
       const lenM = lineLenM(piece);
-      if (a !== b && lenM > 0.5) edges.push({ a, b, lenM, cost: l.cost, coords: piece });
+      if (a !== b && lenM > 0.5) edges.push({ a, b, lenM, cost: l.cost, coords: piece, oneway: l.oneway || undefined });
       startI = i;
     }
   }
   const adj: { to: number; edge: number }[][] = nodes.map(() => []);
   edges.forEach((e, i) => {
     adj[e.a].push({ to: e.b, edge: i });
-    adj[e.b].push({ to: e.a, edge: i });
+    if (!e.oneway) adj[e.b].push({ to: e.a, edge: i });
   });
   return { nodes, edges, adj };
 }
@@ -242,7 +251,7 @@ function dijkstra(g: TrailGraph, src: number, penalty?: Map<number, number>, max
     if (d > dist[v] || len[v] > maxM) continue;
     for (const { to, edge } of g.adj[v]) {
       const e = g.edges[edge];
-      const w = e.lenM * e.cost * (penalty?.get(edge) ?? 1);
+      const w = (e.lenM * e.cost + (e.extra ?? 0)) * (penalty?.get(edge) ?? 1);
       if (d + w < dist[to]) {
         dist[to] = d + w;
         len[to] = len[v] + e.lenM;
@@ -321,11 +330,12 @@ export function insertNodeOnEdge(g: TrailGraph, edge: number, seg: number, q: Pt
   const c1 = [...e.coords.slice(0, seg + 1), q];
   const c2 = [q, ...e.coords.slice(seg + 1)];
   // replace e with a–n, add n–b
-  const e2: Edge = { a: n, b: e.b, lenM: lineLenM(c2), cost: e.cost, coords: c2 };
+  const e2: Edge = { a: n, b: e.b, lenM: lineLenM(c2), cost: e.cost, coords: c2, oneway: e.oneway, extra: e.extra };
   g.adj[e.b] = g.adj[e.b].map((x) => (x.edge === edge ? { to: n, edge: g.edges.length } : x));
-  g.edges[edge] = { a: e.a, b: n, lenM: lineLenM(c1), cost: e.cost, coords: c1 };
+  g.edges[edge] = { a: e.a, b: n, lenM: lineLenM(c1), cost: e.cost, coords: c1, oneway: e.oneway, extra: e.extra };
   g.adj[e.a] = g.adj[e.a].map((x) => (x.edge === edge ? { to: n, edge } : x));
-  g.adj[n].push({ to: e.a, edge }, { to: e.b, edge: g.edges.length });
+  if (!e.oneway) g.adj[n].push({ to: e.a, edge });
+  g.adj[n].push({ to: e.b, edge: g.edges.length });
   g.edges.push(e2);
   return n;
 }

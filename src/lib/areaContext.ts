@@ -369,3 +369,14 @@ export function getAreaContextNear(p: { lat: number; lng: number }): AreaContext
   }
   return null;
 }
+
+/** Is p on industrial land / a quarry / construction site (inside one of the polygons)? */
+export function pointInIndustrial(ctx: AreaContext, p: Pt): boolean {
+  if (!ctx.industrial) return false;
+  for (const poly of ctx.industrial.polys) {
+    const [s, w, n, e] = poly.bbox;
+    if (p[0] < s || p[0] > n || p[1] < w || p[1] > e) continue;
+    if (insideRing(p, poly.ring)) return true;
+  }
+  return false;
+}

@@ -42,6 +42,7 @@ import {
   type TrailGraph,
   type TrailLine,
 } from './trailGraph';
+import { loadNetworkGraph, resetNetworkCacheForTests, type NetActivity } from './streetNetwork';
 import {
   budgetSpent,
   createRoutingBudget,
@@ -208,6 +209,10 @@ const rememberRoute = (key: string, coords: [number, number][]) => {
   recentRoutesByKey.set(key, list);
   saveStoredRecent();
 };
+/** Road bike: the most unpaved / unmarked path a route may include (short connectors), metres. */
+export function roadBikeDirtAllowanceM(routeKm: number): number {
+  return Math.max(300, routeKm * 1000 * 0.02);
+}
 /** A route that was refused after all (dirt / distance) was never shown: don't count it. */
 const forgetLastRoute = (key: string) => {
   const list = recentRoutesByKey.get(key);
@@ -274,6 +279,7 @@ export function resetGenerationVariantsForTests(): void {
 
 /** Tests reuse made-up OSM node ids; real ids never collide, so this only matters in tests. */
 export function resetRoutingCachesForTests(): void {
+  resetNetworkCacheForTests();
   wayAuditCache.clear();
   corridorCache.clear();
   safeCrossingCache.clear();
@@ -4871,7 +4877,7 @@ export async function generateComposedRoute(
           [B, s0],
         ] as [[number, number], [number, number]][]) {
           // first pass of each plan in full (greenway corridor, safe crossings); resizes cheap
-          const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex, undefined, tried.length > 0);
+          const leg = await routeNetworkLeg(a, b, activity, budget, sh, variantIndex, undefined, tried.length > 0 && activity !== 'run');
           if (!leg) break;
           legs.push(leg);
         }
@@ -5076,6 +5082,92 @@ function trailNetworkPointToPoint(
   out.push(...path);
   if (near.d > 5) out.push(end);
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Run / Road Bike on the downloaded street network (update 25)
+// ---------------------------------------------------------------------------
+
+/**
+ * Run / Road Bike Loop or Out & Back planned on the street network downloaded for the area
+ * (see streetNetwork.ts). Road bike: paved streets and paved bike paths only. Run: no ramps or
+ * freeways, greenways first, busy streets / industrial land / unsignalized busy crossings avoided.
+ * Returns null when the network can't be downloaded or doesn't fit; the older planners run then.
+ */
+export async function generateStreetNetworkRoute(
+  start: LatLng,
+  targetDistanceKm: number,
+  routeType: 'loop' | 'out_and_back',
+  activity: ActivityType,
+  budget: RoutingBudget,
+  variantIndex: number = 0,
+  recent: [number, number][][] = []
+): Promise<{
+  coordinates: [number, number][];
+  safeCrossings: SafeCrossing[];
+  safeCrossingNodes: SafeCrossingNode[];
+  routeNodeIds: number[];
+  technicalWarnings?: TechnicalSegmentWarning[];
+  gravelFallbackUsed?: boolean;
+  safetyFallbackUsed?: boolean;
+  terrainFocus?: string;
+  surfaceType?: string;
+  goodEnough: boolean;
+} | null> {
+  const act: NetActivity | null = activity === 'run' ? 'run' : isRoadCyclingActivity(activity) ? 'road_bike' : null;
+  if (!act) return null;
+  const s0: [number, number] = [start.lat, start.lng];
+  budget.onStatus?.(act === 'run' ? 'Loading streets & greenways…' : 'Loading paved roads & bike paths…');
+  const ctx = getAreaContextNear(start);
+  const signals = (ctx?.signals ?? []).filter((n) => n.type === 'traffic_signals' || n.type === 'stop');
+  const net = await loadNetworkGraph(start, targetDistanceKm, act, ctx, signals);
+  if (!net) return null;
+  const { g } = net;
+  const near = nearestOnNetwork(g, s0);
+  const maxAccessM = act === 'run' || net.residential ? 400 : 2500;
+  if (!near || near.d > maxAccessM) return null;
+  const node = insertNodeOnEdge(g, near.edge, near.seg, near.q);
+
+  let access: [number, number][] = [];
+  if (near.d > 30) {
+    budget.onStatus?.('Connecting to the network…');
+    const res = await fetchRealRoadPath([s0, near.q], activity, { allowUTurns: true, budget, skipOverpassAudit: true });
+    access = res && res.coordinates.length >= 2 ? res.coordinates : [s0, near.q];
+  }
+  const accessKm = access.length >= 2 ? calculateTotalDistanceKm(access) : 0;
+  const netKm = targetDistanceKm - 2 * accessKm;
+  if (netKm < targetDistanceKm * 0.5) return null;
+
+  const rand = seededRandom(Math.floor(variantRandom(variantIndex, 131) * 2 ** 31));
+  const wrap = (c: [number, number][]) =>
+    access.length >= 2 ? [...access, ...c.slice(1), ...[...access].reverse().slice(1)] : c;
+  const repeats = (c: [number, number][]) => recent.some((r) => isRepeatRoute(wrap(c), r));
+  budget.onStatus?.(routeType === 'loop' ? 'Planning the loop on the network…' : 'Planning the out & back on the network…');
+  const plan =
+    routeType === 'loop'
+      ? planTrailLoop(g, node, netKm * 1000, rand, repeats, 40)
+      : planTrailOutAndBack(g, node, netKm * 1000, rand, repeats);
+  if (!plan || plan.coords.length < 2) return null;
+  const coords = wrap(plan.coords);
+  const tol = distanceToleranceFraction(targetDistanceKm);
+  const off = Math.abs(calculateTotalDistanceKm(coords) - targetDistanceKm) / targetDistanceKm;
+  const crossCtx = getAreaContextFor(coords);
+  console.info('[Wayline] network planner:', act, routeType, calculateTotalDistanceKm(coords).toFixed(2), 'km', {
+    off: +off.toFixed(3),
+    retrace: +plan.retraceShare.toFixed(2),
+    repeat: repeats(plan.coords),
+    nodes: g.nodes.length,
+  });
+  return {
+    coordinates: coords,
+    safeCrossings: crossCtx ? detectCrossingsGeometric(crossCtx, coords) : [],
+    safeCrossingNodes: ctx?.signals ?? [],
+    routeNodeIds: [],
+    terrainFocus: act === 'run' ? 'Streets & Greenways' : 'Paved Roads & Bike Paths',
+    surfaceType: act === 'road_bike' ? 'Paved (mapped)' : undefined,
+    goodEnough:
+      off <= tol && !repeats(plan.coords) && (routeType === 'out_and_back' || plan.retraceShare <= 0.35),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -5693,6 +5785,23 @@ export async function generateFullRoute(params: {
           console.warn('[Wayline] Trail-network planning failed; using the street planners.', err);
         }
       }
+      // Run / Road Bike: planned on the downloaded street network first (update 25)
+      if (activity === 'run' || isRoadBikeGen) {
+        try {
+          const n = await generateStreetNetworkRoute(
+            startLocation,
+            targetDistanceKm,
+            routeType as 'loop' | 'out_and_back',
+            activity,
+            b,
+            v,
+            recentRoutesByKey.get(variantKey) ?? []
+          );
+          if (n && (n.goodEnough || offOf(n) <= acceptableOff)) return n;
+        } catch (err) {
+          console.warn('[Wayline] Street-network planning failed; using the older planners.', err);
+        }
+      }
       let composed: Awaited<ReturnType<typeof generateComposedRoute>> = null;
       try {
         composed = await generateComposedRoute(
@@ -5739,8 +5848,10 @@ export async function generateFullRoute(params: {
         // A repeat of a recent route still beats an error.
         const repeats = recent.some((prev) => isRepeatRoute(r.coordinates, prev));
         const idx = isRoadBikeGen ? getUnpavedIndexFor(r.coordinates) : null;
-        const dirt = !!idx && findUnpavedAlongRoute(idx, r.coordinates).found;
-        const rank = off + (repeats ? 1 : 0) + (off > acceptableOff ? 3 : 0) + (dirt ? 0.6 : 0);
+        const dirtM = idx ? findUnpavedAlongRoute(idx, r.coordinates).totalM : 0;
+        const dirt = dirtM > 0;
+        const tooMuchDirt = dirtM > roadBikeDirtAllowanceM(calculateTotalDistanceKm(r.coordinates));
+        const rank = off + (repeats ? 1 : 0) + (off > acceptableOff ? 3 : 0) + (dirt ? 0.6 : 0) + (tooMuchDirt ? 5 : 0);
         console.info('[Wayline] variant', variantIndex + attempt, '→', calculateTotalDistanceKm(r.coordinates).toFixed(2), 'km', { off: +off.toFixed(3), repeats, dirt });
         if (!picked || rank < pickedRank) {
           picked = r;
@@ -5821,6 +5932,12 @@ export async function generateFullRoute(params: {
   let unpavedKm: number | undefined;
   let unpavedNames: string[] | undefined;
   if (isRoadBikeGen && routeType !== 'gps_art' && finalIndexMatch?.found) {
+    // more than a short connector of dirt: never shown for a road bike
+    if (finalIndexMatch.totalM > roadBikeDirtAllowanceM(actualDistanceKm)) {
+      forgetLastRoute(variantKey);
+      console.warn('[Wayline] Road bike: refused a route with', Math.round(finalIndexMatch.totalM), 'm unpaved', finalIndexMatch.names);
+      throw new Error((isP2P ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : ROAD_BIKE_UNPAVED_MESSAGE));
+    }
     unpavedKm = Math.round(finalIndexMatch.totalM / 10) / 100;
     unpavedNames = finalIndexMatch.names.slice(0, 3);
     console.info('[Wayline] Road bike: route includes', unpavedKm, 'km unpaved / unmarked', unpavedNames, finalIndexMatch.points.slice(0, 3));
