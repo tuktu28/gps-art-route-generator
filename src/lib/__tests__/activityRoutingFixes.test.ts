@@ -236,14 +236,14 @@ describe('Trail share, candidate selection, and audit trimming', () => {
     ...over,
   });
 
-  it('road bike never picks a candidate with known unpaved surface (returns null if that is all there is)', () => {
+  it('road bike prefers paved; an unpaved candidate is used only when it is all there is (update 24)', () => {
     const dirt = buildRouteCandidate(
       line(offset(0, 0), offset(4000, 0), 20),
       baseRes({ hasUnpavedTrail: true }),
       'road_bike',
       4
     );
-    expect(pickBestRouteCandidate([dirt], 'road_bike', 4, 0.08)).toBeNull();
+    expect(pickBestRouteCandidate([dirt], 'road_bike', 4, 0.08)).toBe(dirt);
 
     const pavedButLonger = buildRouteCandidate(
       line(offset(0, 0), offset(4300, 0), 20),

@@ -184,3 +184,19 @@ describe('Regenerate never trades a fitting route for an error (update 23)', () 
     }
   }, 600000);
 });
+
+describe('Road bike prefers paved but never fails for dirt (update 24)', () => {
+  it('when every way out rides a dirt stretch, a 20 mi Out & Back is still built and labelled', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    // dirt on every way out of the pin (north, south, east, west)
+    const N = densify([pt(0, 300), pt(0, 900)], 50);
+    const S = densify([pt(0, -300), pt(0, -900)], 50);
+    const E = densify([pt(300, 0), pt(900, 0)], 50);
+    const W = densify([pt(-300, 0), pt(-900, 0)], 50);
+    stub({ lines: [], unpaved: [N, S, E, W].map((l, i) => lineF(81 + i, l, { highway: 'track' })) });
+    const r = await generateFullRoute({ startLocation: PIN, startingAddress: 'Pin', activity: 'road_bike', routeType: 'out_and_back', targetDistanceKm: 32.19 });
+    expect(r.coordinates.length).toBeGreaterThan(1);
+    expect(r.unpavedKm).toBeGreaterThan(0);
+  }, 300000);
+});
