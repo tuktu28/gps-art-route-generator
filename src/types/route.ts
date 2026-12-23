@@ -59,6 +59,11 @@ export interface GeneratedRoute {
   elevationAvailable?: boolean;
   /** Road bike: road surfaces couldn't be checked (free map-data servers unavailable). */
   surfaceUnverified?: boolean;
+  /** Road bike: length (km) of unpaved / unmarked path on the route, when no all-paved route was found. */
+  unpavedKm?: number;
+  unpavedNames?: string[];
+  /** The route misses the requested distance a little: "Closest we found: …". */
+  distanceNote?: string;
   /** Crossings couldn't be checked (Postpass street data and the Overpass tag check both down). */
   crossingsUnchecked?: boolean;
   stats: RouteStats;
