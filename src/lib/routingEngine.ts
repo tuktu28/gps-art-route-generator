@@ -208,6 +208,14 @@ const rememberRoute = (key: string, coords: [number, number][]) => {
   recentRoutesByKey.set(key, list);
   saveStoredRecent();
 };
+/** A route that was refused after all (dirt / distance) was never shown: don't count it. */
+const forgetLastRoute = (key: string) => {
+  const list = recentRoutesByKey.get(key);
+  if (list && list.length > 0) {
+    recentRoutesByKey.set(key, list.slice(1));
+    saveStoredRecent();
+  }
+};
 
 /** Evenly spaced points along a line (by distance). */
 function resampleLine(coords: [number, number][], n: number): [number, number][] {
@@ -2797,7 +2805,14 @@ export function buildRouteCandidate(
   const dist = calculateTotalDistanceKm(coords);
   const unprotected =
     res.crossingsVerified ?? (res.audit && !res.audit.auditFailed) ? res.safeCrossings.filter(isUnprotectedCrossing) : [];
-  const knownUnpaved = isRoadCyclingActivity(activity) && res.hasUnpavedTrail;
+  // Road bike: the SAME whole-route dirt check the finished route gets (update 23). Planning used
+  // to check each leg only near its start, so a route could pass planning and then be refused at
+  // the end ("No fully paved route") even though a paved one had been found.
+  let knownUnpaved = isRoadCyclingActivity(activity) && res.hasUnpavedTrail;
+  if (isRoadCyclingActivity(activity) && !knownUnpaved) {
+    const idx = getUnpavedIndexFor(coords);
+    if (idx && findUnpavedAlongRoute(idx, coords).found) knownUnpaved = true;
+  }
   let trailShare = candidateTrailShare(activity, res.audit);
   // Tag check unavailable? Measure trail use from the trail geometry we already downloaded.
   if (
@@ -4710,8 +4725,16 @@ export async function generateComposedRoute(
     return c;
   };
   // Routes shown on the last few clicks only win when nothing new is usable
+  // A repeat that fits beats a new route that misses the distance or rides dirt: an error is
+  // worse than showing a route again (update 23)
+  const usableOff = Math.max(2 * tol, 0.1);
   const best = () => {
-    const fresh = candidates.filter((c) => !recent.some((r) => isRepeatRoute(c.coords, r)));
+    const fresh = candidates.filter(
+      (c) =>
+        !recent.some((r) => isRepeatRoute(c.coords, r)) &&
+        !c.knownUnpaved &&
+        c.diffKm / targetDistanceKm <= usableOff
+    );
     return pickBestRouteCandidate(fresh.length > 0 ? fresh : candidates, activity, targetDistanceKm, tol);
   };
   const isFresh = (c: RouteCandidate | null) => !!c && !recent.some((r) => isRepeatRoute(c.coords, r));
@@ -4829,7 +4852,8 @@ export async function generateComposedRoute(
         return near ? near.p : ideal;
       };
       let tried: { side: number; got: number }[] = [];
-      for (let attempt = 0; attempt < 6 && !good(); attempt++) {
+      let learnedRatio = 0;
+      for (let attempt = 0; attempt < 7 && !good(); attempt++) {
         if (budget.used >= budget.maxCalls - 2 || budgetSpent(budget)) break;
         const A = corner(shape.bA, sideKm * shape.skewA);
         const B = corner(shape.bA + shape.turn, sideKm * shape.skewB);
@@ -4858,15 +4882,17 @@ export async function generateComposedRoute(
         const coords = eliminateSpursAndInAndOuts(joined, true);
         const cand = record(coords, mergeLegResults(legs, coords), [s0, A, B, s0]);
         // Same loop as a recent click: a resize won't change that, so switch to the next plan
+        const got = calculateTotalDistanceKm(coords);
+        if (got > 0.2) learnedRatio = got / sideKm; // route km per km of side, for this area
         if (cand && !isFresh(cand) && switches < 2) {
           switches++;
           planIdx++;
           shape = shapeOf(switches);
-          sideKm = baseSideKm;
+          // start the new plan at the size that fitted here, not from scratch
+          sideKm = learnedRatio ? targetDistanceKm / learnedRatio : baseSideKm;
           tried = [];
           continue;
         }
-        const got = calculateTotalDistanceKm(coords);
         tried.push({ side: sideKm, got });
         if (Math.abs(got - targetDistanceKm) / targetDistanceKm <= tol) break;
         let next = sideKm * (targetDistanceKm / Math.max(0.2, got));
@@ -5692,24 +5718,29 @@ export async function generateFullRoute(params: {
     let attemptsUsed = 0;
     const recent = recentRoutesByKey.get(variantKey) ?? [];
     let pickedRepeats = false;
+    let pickedRank = Infinity;
     for (let attempt = 0; attempt < 3; attempt++) {
       // a retry (repeat route / missed distance) only when there's time left for it
-      if (attempt > 0 && picked && Date.now() > genStart + RETRY_CUTOFF_MS) break;
+      if (attempt > 0 && picked && Date.now() > genStart + RETRY_CUTOFF_MS && pickedRank < 3) break;
+      if (attempt > 0 && Date.now() > hardDeadline - 5000) break; // never past the time limit
       attemptsUsed = attempt + 1;
       if (attempt > 0) onStatus?.(pickedRepeats ? 'Finding a different route…' : 'Trying another direction for the right distance…');
       try {
         const r = await runVariant(variantIndex + attempt, attempt === 0 ? budget : createRoutingBudget(20, onStatus));
         const off = Math.abs(calculateTotalDistanceKm(r.coordinates) - targetDistanceKm) / targetDistanceKm;
-        // A repeat of the route already on screen only wins if nothing else is usable
+        // Ranking (update 23): unusable (wrong distance, or dirt on a road bike) < repeat < new.
+        // A repeat of a recent route still beats an error.
         const repeats = recent.some((prev) => isRepeatRoute(r.coordinates, prev));
-        const rank = off + (repeats ? 1 : 0);
-        const pickedRank = pickedOff + (pickedRepeats ? 1 : 0);
+        const idx = isRoadBikeGen ? getUnpavedIndexFor(r.coordinates) : null;
+        const dirt = !!idx && findUnpavedAlongRoute(idx, r.coordinates).found;
+        const rank = off + (repeats ? 1 : 0) + (off > acceptableOff ? 3 : 0) + (dirt ? 6 : 0);
         if (!picked || rank < pickedRank) {
           picked = r;
           pickedOff = off;
           pickedRepeats = repeats;
+          pickedRank = rank;
         }
-        if (off <= acceptableOff && !repeats) break;
+        if (off <= acceptableOff && !repeats && !dirt) break;
       } catch (err) {
         lastError = err;
       }
@@ -5747,6 +5778,7 @@ export async function generateFullRoute(params: {
   if (routeType !== 'gps_art' && !isP2P) {
     const off = Math.abs(actualDistanceKm - targetDistanceKm) / targetDistanceKm;
     if (off > Math.max(2 * distanceToleranceFraction(targetDistanceKm), 0.1)) {
+      forgetLastRoute(variantKey);
       const inMi = unit !== 'km';
       const fmt = (km: number) => (inMi ? km / 1.60934 : km).toFixed(1);
       const u = inMi ? 'mi' : 'km';
@@ -5784,6 +5816,7 @@ export async function generateFullRoute(params: {
     routeType !== 'gps_art' &&
     ((finalAudit && !finalAudit.auditFailed && finalAudit.hasUnpavedTrail) || finalIndexMatch?.found)
   ) {
+    forgetLastRoute(variantKey);
     if ((params.retryCount ?? 0) < 1) {
       onStatus?.('Avoiding an unpaved section…');
       return generateFullRoute({
@@ -5792,7 +5825,9 @@ export async function generateFullRoute(params: {
         retryCount: (params.retryCount ?? 0) + 1,
       });
     }
-    throw new Error(isP2P ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : ROAD_BIKE_UNPAVED_MESSAGE);
+    const where = finalIndexMatch?.names?.length ? ` (unpaved / unmarked section: ${finalIndexMatch.names.slice(0, 3).join(', ')})` : '';
+    if (finalIndexMatch?.found) console.warn('[Wayline] Road bike: unpaved section at', finalIndexMatch.points.slice(0, 5));
+    throw new Error((isP2P ? ROAD_BIKE_P2P_UNPAVED_MESSAGE : ROAD_BIKE_UNPAVED_MESSAGE) + where);
   }
 
   // Road bike: say so when road surfaces couldn't be checked (map-data servers down)

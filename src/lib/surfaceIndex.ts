@@ -265,10 +265,21 @@ const insideBox = (bb: [number, number, number, number], [lat, lng]: Pt) =>
  */
 export function getUnpavedIndexFor(coords: Pt[]): UnpavedIndex | null {
   if (coords.length === 0) return null;
+  // Share by LENGTH (every ~100 m), not by vertex count: a simplified route has few vertices,
+  // so a long straight leg used to count as one point
+  const samples: Pt[] = [coords[0]];
+  for (let i = 1; i < coords.length; i++) {
+    const [x, y] = toXY(coords[i - 1], coords[i]);
+    const n = Math.max(1, Math.ceil(Math.hypot(x, y) / 100));
+    for (let k = 1; k <= n; k++) {
+      const t = k / n;
+      samples.push([coords[i - 1][0] + (coords[i][0] - coords[i - 1][0]) * t, coords[i - 1][1] + (coords[i][1] - coords[i - 1][1]) * t]);
+    }
+  }
   for (const { index } of loaded) {
     if (!insideBox(index.bbox, coords[0])) continue;
-    const inside = coords.filter((p) => insideBox(index.bbox, p)).length;
-    if (inside / coords.length >= 0.5) return index;
+    const inside = samples.filter((p) => insideBox(index.bbox, p)).length;
+    if (inside / samples.length >= 0.5) return index;
   }
   return null;
 }
